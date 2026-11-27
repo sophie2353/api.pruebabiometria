@@ -26,6 +26,9 @@ let systemStatus = {
   updatedAt: null
 };
 
+const createPayRouter = require('./paySimulacion');
+app.use('/api/pay', createPayRouter(webpush, subscriptions));
+
 // 1. Obtener llave pública VAPID para suscribir el navegador
 app.get('/api/push/public-key', (req, res) => {
   res.json({ publicKey: vapidKeys.publicKey });
