@@ -34,6 +34,22 @@ app.get('/api/push/public-key', (req, res) => {
   res.json({ publicKey: vapidKeys.publicKey });
 });
 
+// Prueba de Push real con 5s de delay para bloquear la pantalla
+app.post('/api/push/test-admin', (req, res) => {
+  if (!subscriptions.ADMIN) {
+    return res.json({ ok: false, error: 'ADMIN no suscrito' });
+  }
+  res.json({ ok: true });
+  setTimeout(() => {
+    webpush.sendNotification(subscriptions.ADMIN, JSON.stringify({
+      title: 'Prueba S#1 Exitosa',
+      body: 'Tu banner Push funciona incluso con pantalla bloqueada.',
+      url: '/panel.html'
+    })).catch((err) => console.error('Error Push test:', err.message));
+  }, 5000);
+});
+
+
 // 2. Guardar suscripción Push por rol (ADMIN o SUPERVISOR)
 app.post('/api/push/subscribe', (req, res) => {
   const { role, subscription } = req.body;
