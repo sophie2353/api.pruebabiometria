@@ -64,60 +64,6 @@ app.get('/api/support/status', (req, res) => {
   res.json({ ok: true, ...systemStatus });
 });
 
-// 4. SUPERVISOR/CLIENTE reporta error -> Push directo a ADMIN
-app.post('/api/support/incident', async (req, res) => {
-  const { clientId = 'SUP-#01', moduleName = 'Botón Activar Campaña', detail = 'Error 500 simulado' } = req.body;
-
-  systemStatus = {
-    buttonState: 'ERROR',
-    lastError: `${moduleName}: ${detail}`,
-    clientId,
-    updatedAt: new Date().toLocaleTimeString()
-  };
-
-  let adminNotified = false;
-  if (subscriptions.ADMIN) {
-    try {
-      await webpush.sendNotification(subscriptions.ADMIN, JSON.stringify({
-        title: `⚠️ FALLO EN ${clientId}`,
-        body: `Le está fallando: ${moduleName} (${detail})`,
-        url: '/panel.html'
-      }));
-      adminNotified = true;
-    } catch (err) {
-      console.error('Error enviando Push a ADMIN:', err.message);
-    }
-  }
-
-  res.json({ ok: true, adminNotified, status: systemStatus });
-});
-
-// 5. ADMIN marca resuelto -> Botón pasa a ACTIVATE + Push directo a SUPERVISOR
-app.post('/api/support/resolve', async (req, res) => {
-  systemStatus = {
-    ...systemStatus,
-    buttonState: 'ACTIVATE',
-    lastError: null,
-    updatedAt: new Date().toLocaleTimeString()
-  };
-
-  let supNotified = false;
-  if (subscriptions.SUPERVISOR) {
-    try {
-      await webpush.sendNotification(subscriptions.SUPERVISOR, JSON.stringify({
-        title: '✅ ACTIVO',
-        body: 'Ya está el botón resuelto. Toca aquí para continuar.',
-        url: '/flujo.html'
-      }));
-      supNotified = true;
-    } catch (err) {
-      console.error('Error enviando Push a SUPERVISOR:', err.message);
-    }
-  }
-
-  res.json({ ok: true, supNotified, status: systemStatus });
-});
-
 // Almacenamiento en memoria para pruebas (luego pasa a MongoDB)
 const leadSubscriptions = {}; // { 'LEAD-XXX': subscription }
 const activeIncidents = {};   // { 'LEAD-XXX': { reason, detail, url } }
