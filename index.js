@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const webpush = require('web-push');
+const seryx = require('seryx');
 
 const app = express();
 app.use(cors());
@@ -179,6 +180,11 @@ app.post('/api/tracker/resolve-lead', async (req, res) => {
 
   delete activeIncidents[leadId];
   res.json({ ok: true, leadNotified: Boolean(sub) });
+});
+
+// Sirve el script del SDK para cualquier cliente o tu propio frontend
+app.get('/seryx.js', (req, res) => {
+  res.sendFile(seryx.sdkPath);
 });
 
 const PORT = process.env.PORT || 3000;
