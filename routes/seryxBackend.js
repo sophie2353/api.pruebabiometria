@@ -8,6 +8,7 @@ const { enviarPushARol } = require('../services/cron');
 
 module.exports = function mountSeryxBackend(app, webpush) {
   const BASE_URL = (process.env.BASE_URL || 'https://apisimulacion-3re4.onrender.com').replace(/\/$/, '');
+  const FRONTEND_URL = (process.env.FRONTEND_URL || BASE_URL).replace(/\/$/, '');
 
   // 1. SERVIR EL SDK PRIVADO SERYX PARA CUALQUIER WEB
   app.get('/seryx.js', (req, res) => {
@@ -85,7 +86,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
   // 5. CARGA MASIVA DESDE FRONTEND (DIVIDE 50/50 ENTRE ADMIN Y SUPERVISOR)
   app.post('/api/outreach/upload', async (req, res) => {
     try {
-      const { contacts = [] } = req.body; // [{ name, company, email, linkedin, instagram, website, type }]
+      const { contacts = [] } = req.body;
       if (!Array.isArray(contacts) || !contacts.length) {
         return res.status(400).json({ ok: false, error: 'Lista vacía' });
       }
@@ -152,8 +153,8 @@ module.exports = function mountSeryxBackend(app, webpush) {
     res.json({ ok: true, leadId });
   });
 
-  // 9. LINK CORTO /v/:leadId -> REGISTRA APERTURA DE LOOM Y REDIRIGE
-    app.get('/v/:leadId', async (req, res) => {
+  // 9. LINK CORTO /v/:leadId -> REGISTRA APERTURA Y REDIRIGE AL VIDEO EN FLUJO
+  app.get('/v/:leadId', async (req, res) => {
     const { leadId } = req.params;
     const lead = await LeadOutreach.findOneAndUpdate(
       { leadId },
@@ -161,8 +162,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
       { new: true }
     );
     const tipo = lead?.type || 'CONSULTORIA';
-    const frontendUrl = (process.env.FRONTEND_URL || BASE_URL).replace(/\/$/, '');
-    res.redirect(302, `${frontendUrl}/index.html?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
+    res.redirect(302, `${FRONTEND_URL}/index.html?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
   });
 
   // 10. RECIBIR % DE AVANCE (50%, 70%, 80%) DESDE SERYX SDK
@@ -185,12 +185,10 @@ module.exports = function mountSeryxBackend(app, webpush) {
 
     await Incident.create({ clientId: req.tenant.clientId, leadId, reason, detail, url, device, lang });
 
-    // A) Aviso al Slack del cliente
     if (req.tenant.slackWebhook) {
       await seryx.notificarSlack(req.tenant.slackWebhook, { leadId, reason, detail, device, lang, url });
     }
 
-    // B) Push SOLO al equipo de ESE cliente
     const payload = JSON.stringify({
       title: `⚠️ Fuga por ${reason}`,
       body: `${leadId}: ${detail}`,
@@ -253,5 +251,105 @@ module.exports = function mountSeryxBackend(app, webpush) {
         '/supervisor.html'
       );
     }, 10000);
+  });
+
+  // 14. KUNFUPAY: CREAR CHECKOUT POR PAÍS (DESDE FLUJO.HTML)
+  app.post('/api/pay/kunfupay/create', async (req, res) => {
+    try {
+      const { plan = 'CONSULTORIA_450', amount = 450, country = 'US', email, leadId = '' } = req.body;
+      const apiKey = process.env.KUNFUPAY_API_KEY;
+      const apiUrl = process.env.KUNFUPAY_API_URL;
+
+      if (!apiKey || !apiUrl) {
+        return res.status(503).json({ ok: false, error: 'Faltan KUNFUPAY_API_KEY / KUNFUPAY_API_URL en Render.' });
+      }
+
+      const kfRes = await fetch(apiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+          amount: Number(amount),
+          currency: 'USD',
+          country,
+          customer_email: email,
+          description: `SERYX - ${plan}`,
+          metadata: { plan, email, leadId, country },
+          success_url: `${FRONTEND_URL}/client.html?paid=true`,
+          cancel_url: `${FRONTEND_URL}/flujo.html?leadId=${encodeURIComponent(leadId)}`,
+          webhook_url: `${BASE_URL}/api/pay/kunfupay/webhook`
+        })
+      });
+
+      const data = await kfRes.json();
+      const checkoutUrl = data.checkout_url || data.payment_url || data.url || data.data?.checkout_url;
+
+      if (!kfRes.ok || !checkoutUrl) {
+        return res.status(400).json({ ok: false, error: data.message || 'KunfuPay no devolvió enlace de pago.' });
+      }
+
+      res.json({ ok: true, checkoutUrl });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 15. KUNFUPAY WEBHOOK: PAGO APROBADO -> CREA API KEY + AVISA POR PUSH
+  app.post('/api/pay/kunfupay/webhook', async (req, res) => {
+    try {
+      const secret = process.env.KUNFUPAY_WEBHOOK_SECRET;
+      const incomingSecret = req.headers['x-webhook-secret'] || req.headers['x-kunfupay-signature'];
+      if (secret && incomingSecret && incomingSecret !== secret) {
+        return res.status(401).json({ ok: false, error: 'Firma inválida' });
+      }
+
+      const body = req.body || {};
+      const status = String(body.status || body.data?.status || '').toLowerCase();
+      const aprobado = ['paid', 'approved', 'completed', 'succeeded', 'finished'].includes(status);
+
+      if (!aprobado) return res.json({ ok: true, ignored: true });
+
+      const meta = body.metadata || body.data?.metadata || {};
+      const plan = meta.plan || 'CONSULTORIA_450';
+      const email = meta.email || body.customer_email || '';
+      const leadId = meta.leadId || '';
+
+      const count = await Tenant.countDocuments({ plan: { $nin: ['ADMIN', 'SUPERVISOR'] } });
+      const clientId = `CLI-${String(count + 1).padStart(2, '0')}`;
+      const apiKey = `srx_live_${crypto.randomBytes(24).toString('hex')}`;
+
+      await Tenant.create({
+        clientId,
+        apiKey,
+        name: email || clientId,
+        plan,
+        supportEmail: email,
+        active: true
+      });
+
+      if (leadId) {
+        await LeadOutreach.updateOne({ leadId }, { status: 'CONVERTED' });
+      }
+
+      await enviarPushARol(
+        webpush, 'ADMIN',
+        `Nuevo Pago KunfuPay (${plan})`,
+        `Cliente ${clientId} creado automáticamente (${email || 'Sin correo'}).`,
+        '/admin.html'
+      );
+
+      await enviarPushARol(
+        webpush, 'SUPERVISOR',
+        `Pago Confirmado (${plan})`,
+        `${clientId} listo para instalación de SERYX.`,
+        '/supervisor.html'
+      );
+
+      res.json({ ok: true, clientId });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
   });
 };
