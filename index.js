@@ -1,137 +1,84 @@
 const express = require('express');
 const cors = require('cors');
+const mongoose = require('mongoose');
 const webpush = require('web-push');
-const seryx = require('seryx');
+
+const createPayRouter = require('./paySimulacion');
+const mountSeryxBackend = require('./routes/seryxBackend');
+const { iniciarCrons, enviarPushARol } = require('./services/cron');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
-// Genera llaves VAPID automáticas si no las pones en Variables de Entorno de Render
+// 1. Conexión a MongoDB
+if (process.env.MONGO_URI) {
+  mongoose.connect(process.env.MONGO_URI)
+    .then(() => console.log('✅ MongoDB conectado correctamente'))
+    .catch((err) => console.error('❌ Error conectando MongoDB:', err.message));
+} else {
+  console.warn('⚠️ Falta MONGO_URI en las Variables de Entorno de Render');
+}
+
+// 2. Llaves VAPID para Web Push
 const vapidKeys = (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY)
   ? { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY }
   : webpush.generateVAPIDKeys();
 
 webpush.setVapidDetails(
-  'mailto:socredi18@gamil.com',
+  'mailto:socredi18@gmail.com',
   vapidKeys.publicKey,
   vapidKeys.privateKey
 );
 
-// Memoria temporal para la prueba
+// Compatibilidad con paySimulacion y estado base
 const subscriptions = { ADMIN: null, SUPERVISOR: null };
-let systemStatus = {
-  buttonState: 'ACTIVATE', // 'ACTIVATE' | 'ERROR'
+const systemStatus = {
+  buttonState: 'ACTIVATE',
   lastError: null,
   clientId: 'SUP-#01',
   updatedAt: null
 };
 
-const createPayRouter = require('./paySimulacion');
 app.use('/api/pay', createPayRouter(webpush, subscriptions));
 
-// 1. Obtener llave pública VAPID para suscribir el navegador
+// 3. Llave pública VAPID
 app.get('/api/push/public-key', (req, res) => {
   res.json({ publicKey: vapidKeys.publicKey });
 });
 
-// Prueba de Push real con 5s de delay para bloquear la pantalla
-app.post('/api/push/test-admin', (req, res) => {
-  if (!subscriptions.ADMIN) {
-    return res.json({ ok: false, error: 'ADMIN no suscrito' });
-  }
+// 4. Prueba de Push real con 5s de delay para bloquear la pantalla
+app.post('/api/push/test-admin', async (req, res) => {
   res.json({ ok: true });
-  setTimeout(() => {
-    webpush.sendNotification(subscriptions.ADMIN, JSON.stringify({
-      title: 'Prueba S#1 Exitosa',
-      body: 'Tu banner Push funciona incluso con pantalla bloqueada.',
-      url: '/panel.html'
-    })).catch((err) => console.error('Error Push test:', err.message));
+  setTimeout(async () => {
+    const sentDb = await enviarPushARol(
+      webpush,
+      'ADMIN',
+      'Prueba SERYX Exitosa',
+      'Tu banner Push funciona incluso con pantalla bloqueada.',
+      '/admin.html'
+    ).catch(() => false);
+
+    if (!sentDb && subscriptions.ADMIN) {
+      webpush.sendNotification(subscriptions.ADMIN, JSON.stringify({
+        title: 'Prueba SERYX Exitosa',
+        body: 'Tu banner Push funciona incluso con pantalla bloqueada.',
+        url: '/admin.html'
+      })).catch((err) => console.error('Error Push test:', err.message));
+    }
   }, 5000);
 });
 
-
-// 2. Guardar suscripción Push por rol (ADMIN o SUPERVISOR)
-app.post('/api/push/subscribe', (req, res) => {
-  const { role, subscription } = req.body;
-  if (!role || !subscription) return res.status(400).json({ ok: false });
-  subscriptions[role.toUpperCase()] = subscription;
-  res.json({ ok: true, role: role.toUpperCase() });
-});
-
-// 3. Consultar estado actual del botón
+// 5. Estado general del botón
 app.get('/api/support/status', (req, res) => {
   res.json({ ok: true, ...systemStatus });
 });
 
-// Almacenamiento en memoria para pruebas (luego pasa a MongoDB)
-const leadSubscriptions = {}; // { 'LEAD-XXX': subscription }
-const activeIncidents = {};   // { 'LEAD-XXX': { reason, detail, url } }
+// 6. Montar rutas de SERYX (SDK, Tenants/API Keys, Carga Masiva, Loom, Tracker y Test 10s)
+mountSeryxBackend(app, webpush);
 
-// 1. RECIBIR ABANDONO / ERROR -> ENVIAR A SLACK + PUSH DE SOPORTE
-app.post('/api/tracker/exit', async (req, res) => {
-  const { leadId, reason, detail, url, device, lang, slackWebhook } = req.body;
-  if (!leadId || !reason) return res.status(400).json({ ok: false });
-
-  activeIncidents[leadId] = { reason, detail, url, device, lang, timestamp: new Date().toISOString() };
-
-  // A) Enviar alerta al Slack del cliente si configuró Webhook
-  if (slackWebhook && slackWebhook.startsWith('https://hooks.slack.com/')) {
-    fetch(slackWebhook, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: `🚨 *Fuga de Lead Detectada (${leadId})*\n• *Motivo:* ${reason}\n• *Detalle:* ${detail}\n• *Dispositivo:* ${device} (${lang})\n• *URL:* ${url}`
-      })
-    }).catch((err) => console.error('Error Slack Webhook:', err.message));
-  }
-
-  // B) Enviar Push al Admin / Soporte si está suscrito
-  if (subscriptions.ADMIN) {
-    webpush.sendNotification(subscriptions.ADMIN, JSON.stringify({
-      title: `⚠️ Lead salió por ${reason}`,
-      body: `${leadId}: ${detail}`,
-      url: '/panel.html'
-    })).catch(() => {});
-  }
-
-  res.json({ ok: true, leadId });
-});
-
-// 2. EQUIPO MARCA RESUELTO -> ENVÍA ALERTA DE RECUPERACIÓN AL VISITANTE
-app.post('/api/tracker/resolve-lead', async (req, res) => {
-  const { leadId } = req.body;
-  const incident = activeIncidents[leadId];
-  const sub = leadSubscriptions[leadId];
-
-  if (!incident) return res.json({ ok: false, error: 'Incidente no encontrado' });
-
-  const mensajesPorMotivo = {
-    BOTON_ERROR: 'un fallo en un botón',
-    DISPOSITIVO: 'un ajuste visual en tu dispositivo',
-    FORMULARIO_EXTENSO: 'el formulario',
-    CHATBOT: 'una pausa en el chat',
-    IDIOMA: 'el idioma de la página'
-  };
-
-  const motivoTexto = mensajesPorMotivo[incident.reason] || 'un inconveniente técnico';
-
-  if (sub) {
-    await webpush.sendNotification(sub, JSON.stringify({
-      title: '✨ Ya lo solucionamos para ti',
-      body: `Saliste de la web por ${motivoTexto}. Ya está todo listo, ¿quieres regresar?`,
-      url: incident.url
-    })).catch(() => {});
-  }
-
-  delete activeIncidents[leadId];
-  res.json({ ok: true, leadNotified: Boolean(sub) });
-});
-
-// Sirve el script del SDK para cualquier cliente o tu propio frontend
-app.get('/seryx.js', (req, res) => {
-  res.sendFile(seryx.sdkPath);
-});
+// 7. Iniciar CRON Lunes a Viernes (40 correos/día + Seguimientos 72h y Día 7)
+iniciarCrons(webpush);
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Backend de prueba activo en puerto ${PORT}`));
+app.listen(PORT, () => console.log(`🚀 Backend SERYX activo en puerto ${PORT}`));
