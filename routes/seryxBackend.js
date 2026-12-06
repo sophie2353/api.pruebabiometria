@@ -153,14 +153,16 @@ module.exports = function mountSeryxBackend(app, webpush) {
   });
 
   // 9. LINK CORTO /v/:leadId -> REGISTRA APERTURA DE LOOM Y REDIRIGE
-  app.get('/v/:leadId', async (req, res) => {
+    app.get('/v/:leadId', async (req, res) => {
     const { leadId } = req.params;
-    await LeadOutreach.findOneAndUpdate(
+    const lead = await LeadOutreach.findOneAndUpdate(
       { leadId },
-      { loomViewed: true, $inc: { viewsCount: 1 }, lastViewedAt: new Date() }
+      { loomViewed: true, $inc: { viewsCount: 1 }, lastViewedAt: new Date() },
+      { new: true }
     );
-    const destino = process.env.LOOM_DEFAULT_URL || `${BASE_URL}/index.html?leadId=${encodeURIComponent(leadId)}`;
-    res.redirect(302, destino);
+    const tipo = lead?.type || 'CONSULTORIA';
+    const frontendUrl = (process.env.FRONTEND_URL || BASE_URL).replace(/\/$/, '');
+    res.redirect(302, `${frontendUrl}/index.html?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
   });
 
   // 10. RECIBIR % DE AVANCE (50%, 70%, 80%) DESDE SERYX SDK
