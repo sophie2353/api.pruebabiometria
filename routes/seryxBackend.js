@@ -5,6 +5,7 @@ const LeadOutreach = require('../models/LeadOutreach');
 const Incident = require('../models/Incident');
 const { enviarLinkSeguimiento } = require('../services/mailer');
 const { enviarPushARol } = require('../services/cron');
+const { validarStaff, strictLimiter, safeEqual } = require('../middleware/security');
 
 module.exports = function mountSeryxBackend(app, webpush) {
   const BASE_URL = (process.env.BASE_URL || 'https://apisimulacion-3re4.onrender.com').replace(/\/$/, '');
@@ -17,18 +18,28 @@ module.exports = function mountSeryxBackend(app, webpush) {
 
   // MIDDLEWARE DE AISLAMIENTO MULTI-CLIENTE POR API KEY
   async function validarTenant(req, res, next) {
-    const apiKey = req.headers['x-api-key'] || req.body?.apiKey;
-    if (!apiKey) return res.status(401).json({ ok: false, error: 'Falta API Key' });
-    const tenant = await Tenant.findOne({ apiKey, active: true });
-    if (!tenant) return res.status(401).json({ ok: false, error: 'API Key inválida' });
-    req.tenant = tenant;
-    next();
+    try {
+      const apiKey = req.headers['x-api-key'] || req.body?.apiKey;
+      if (typeof apiKey !== 'string' || !apiKey.startsWith('srx_')) {
+        return res.status(401).json({ ok: false, error: 'API Key inválida o ausente' });
+      }
+      const tenant = await Tenant.findOne({ apiKey, active: true });
+      if (!tenant) return res.status(401).json({ ok: false, error: 'API Key inválida' });
+      req.tenant = tenant;
+      next();
+    } catch (err) {
+      console.error('[SERYX TENANT AUTH]', err);
+      res.status(500).json({ ok: false, error: 'Error interno de autenticación' });
+    }
   }
 
-  // 2. GENERAR CLIENT_ID Y API_KEY (TRAS PAGO O DESDE ADMIN)
-  app.post('/api/admin/create-client', async (req, res) => {
+  // 2. GENERAR CLIENT_ID Y API_KEY (SOLO STAFF)
+  app.post('/api/admin/create-client', validarStaff, strictLimiter, async (req, res) => {
     try {
-      const { name, plan = 'SERYX_1500', supportEmail = '' } = req.body;
+      const name = String(req.body.name || 'Nuevo Cliente').slice(0, 120);
+      const plan = String(req.body.plan || 'SERYX_1500').slice(0, 40);
+      const supportEmail = String(req.body.supportEmail || '').slice(0, 150);
+
       const count = await Tenant.countDocuments({ plan: { $nin: ['ADMIN', 'SUPERVISOR'] } });
       const clientId = `CLI-${String(count + 1).padStart(2, '0')}`;
       const apiKey = `srx_live_${crypto.randomBytes(24).toString('hex')}`;
@@ -36,38 +47,62 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const tenant = await Tenant.create({ clientId, apiKey, name, plan, supportEmail });
       res.json({ ok: true, clientId: tenant.clientId, apiKey: tenant.apiKey, plan: tenant.plan });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      console.error('[SERYX CREATE CLIENT]', err);
+      res.status(500).json({ ok: false, error: 'Error creando cliente' });
     }
   });
 
-  // 3. CONFIGURACIÓN DEL CLIENTE (GUARDAR SLACK / DOMINIO / CORREO)
+  // 3. CONFIGURACIÓN DEL CLIENTE (AISLADO POR API KEY)
   app.post('/api/client/config', validarTenant, async (req, res) => {
-    const { slackWebhook, supportEmail, allowedDomain } = req.body;
-    if (slackWebhook !== undefined) req.tenant.slackWebhook = slackWebhook;
-    if (supportEmail !== undefined) req.tenant.supportEmail = supportEmail;
-    if (allowedDomain !== undefined) req.tenant.allowedDomain = allowedDomain;
-    await req.tenant.save();
-    res.json({ ok: true, clientId: req.tenant.clientId });
+    try {
+      const { slackWebhook, supportEmail, allowedDomain } = req.body;
+      if (typeof slackWebhook === 'string') {
+        if (slackWebhook && !slackWebhook.startsWith('https://hooks.slack.com/')) {
+          return res.status(400).json({ ok: false, error: 'Webhook de Slack inválido' });
+        }
+        req.tenant.slackWebhook = slackWebhook;
+      }
+      if (typeof supportEmail === 'string') req.tenant.supportEmail = supportEmail.slice(0, 150);
+      if (typeof allowedDomain === 'string') req.tenant.allowedDomain = allowedDomain.slice(0, 150);
+      await req.tenant.save();
+      res.json({ ok: true, clientId: req.tenant.clientId });
+    } catch (err) {
+      console.error('[SERYX CLIENT CONFIG]', err);
+      res.status(500).json({ ok: false, error: 'Error guardando configuración' });
+    }
   });
 
-  // 4. SUSCRIPCIÓN PUSH UNIFICADA (ADMIN, SUPERVISOR, CLIENTE O VISITANTE)
+  // 4. SUSCRIPCIÓN PUSH UNIFICADA (STAFF PROTEGIDO + CLIENTE + VISITANTE)
   app.post('/api/push/subscribe', async (req, res) => {
     try {
       const { role, apiKey, leadId, subscription } = req.body;
-      if (!subscription) return res.status(400).json({ ok: false, error: 'Falta subscription' });
-
-      if (role === 'VISITOR' && leadId) {
-        await Incident.updateMany({ leadId, resolved: false }, { visitorPushSub: subscription });
-        return res.json({ ok: true, savedFor: leadId });
+      if (!subscription || typeof subscription.endpoint !== 'string') {
+        return res.status(400).json({ ok: false, error: 'Falta subscription válida' });
       }
 
-      const query = apiKey ? { apiKey } : { clientId: role || 'ADMIN' };
+      if (role === 'VISITOR' && leadId) {
+        await Incident.updateMany({ leadId: String(leadId), resolved: false }, { visitorPushSub: subscription });
+        return res.json({ ok: true, savedFor: String(leadId) });
+      }
+
+      // Si intenta suscribirse como ADMIN o SUPERVISOR, exige llave Staff
+      if (!apiKey) {
+        const staffSecret = process.env.STAFF_API_SECRET;
+        const incoming = req.headers['x-staff-key'];
+        if (!staffSecret || !incoming || !safeEqual(String(incoming), staffSecret)) {
+          return res.status(401).json({ ok: false, error: 'Acceso Staff requerido para Push interno' });
+        }
+      }
+
+      const safeRole = role === 'SUPERVISOR' ? 'SUPERVISOR' : 'ADMIN';
+      const query = typeof apiKey === 'string' ? { apiKey, active: true } : { clientId: safeRole };
       let tenant = await Tenant.findOne(query);
-      if (!tenant && (role === 'ADMIN' || role === 'SUPERVISOR')) {
+
+      if (!tenant && !apiKey) {
         tenant = await Tenant.create({
-          clientId: role,
-          apiKey: `srx_internal_${role.toLowerCase()}`,
-          plan: role
+          clientId: safeRole,
+          apiKey: `srx_internal_${safeRole.toLowerCase()}_${crypto.randomBytes(8).toString('hex')}`,
+          plan: safeRole
         });
       }
       if (!tenant) return res.status(404).json({ ok: false, error: 'Tenant no encontrado' });
@@ -79,12 +114,13 @@ module.exports = function mountSeryxBackend(app, webpush) {
       }
       res.json({ ok: true, clientId: tenant.clientId });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      console.error('[SERYX PUSH SUB]', err);
+      res.status(500).json({ ok: false, error: 'Error guardando suscripción Push' });
     }
   });
 
-  // 5. CARGA MASIVA DESDE FRONTEND (DIVIDE 50/50 ENTRE ADMIN Y SUPERVISOR)
-  app.post('/api/outreach/upload', async (req, res) => {
+  // 5. CARGA MASIVA DESDE FRONTEND (SOLO STAFF, DIVIDE 50/50)
+  app.post('/api/outreach/upload', validarStaff, strictLimiter, async (req, res) => {
     try {
       const { contacts = [] } = req.body;
       if (!Array.isArray(contacts) || !contacts.length) {
@@ -94,16 +130,16 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const mitad = Math.ceil(contacts.length / 2);
       const docs = contacts.map((c, idx) => {
         const isAdmin = idx < mitad;
-        const num = String(isAdmin ? idx + 1 : idx - mitad + 1).padStart(3, '0');
+        const num = String(isAdmin ? idx + 1 : idx - mitad + 1).padStart(4, '0');
         return {
           leadId: `${isAdmin ? 'ADM' : 'SUP'}-${num}`,
           owner: isAdmin ? 'ADMIN' : 'SUPERVISOR',
-          name: c.name || '',
-          company: c.company || '',
-          email: c.email || '',
-          linkedin: c.linkedin || '',
-          instagram: c.instagram || '',
-          website: c.website || '',
+          name: String(c.name || '').slice(0, 120),
+          company: String(c.company || '').slice(0, 120),
+          email: String(c.email || '').slice(0, 150),
+          linkedin: String(c.linkedin || '').slice(0, 250),
+          instagram: String(c.instagram || '').slice(0, 150),
+          website: String(c.website || '').slice(0, 250),
           type: c.type === 'PRODUCTO' ? 'PRODUCTO' : 'CONSULTORIA'
         };
       });
@@ -111,129 +147,174 @@ module.exports = function mountSeryxBackend(app, webpush) {
       await LeadOutreach.insertMany(docs, { ordered: false }).catch(() => {});
       res.json({ ok: true, total: docs.length, adminCount: mitad, supervisorCount: docs.length - mitad });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      console.error('[SERYX UPLOAD]', err);
+      res.status(500).json({ ok: false, error: 'Error cargando contactos' });
     }
   });
 
-  // 6. OBTENER PANEL DE LEADS PARA ADMIN O SUPERVISOR
-  app.get('/api/outreach/leads', async (req, res) => {
-    const owner = (req.query.owner || 'ADMIN').toUpperCase();
-    const filter = owner === 'ALL' ? {} : { owner };
+  // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
+  app.get('/api/outreach/leads', validarStaff, async (req, res) => {
+    try {
+      const rawOwner = String(req.query.owner || 'ADMIN').toUpperCase();
+      const allowedOwners = ['ADMIN', 'SUPERVISOR', 'ALL'];
+      const owner = allowedOwners.includes(rawOwner) ? rawOwner : 'ADMIN';
+      const filter = owner === 'ALL' ? {} : { owner };
 
-    const [dailyManual, followUp72h, followUp7d, activeLeads] = await Promise.all([
-      LeadOutreach.find({ ...filter, status: { $in: ['PENDING', 'EMAIL_SENT'] } }).limit(20),
-      LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gte: 70, $lte: 80 } }),
-      LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gt: 80 } }),
-      LeadOutreach.find({ ...filter, status: { $in: ['POSITIVE', 'LINK_SENT'] } }).sort({ lastViewedAt: -1 }).limit(50)
-    ]);
+      const [dailyManual, followUp72h, followUp7d, activeLeads] = await Promise.all([
+        LeadOutreach.find({ ...filter, status: { $in: ['PENDING', 'EMAIL_SENT'] } }).limit(20),
+        LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gte: 70, $lte: 80 } }),
+        LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gt: 80 } }),
+        LeadOutreach.find({ ...filter, status: { $in: ['POSITIVE', 'LINK_SENT'] } }).sort({ lastViewedAt: -1 }).limit(50)
+      ]);
 
-    res.json({ ok: true, dailyManual, followUp72h, followUp7d, activeLeads });
+      res.json({ ok: true, dailyManual, followUp72h, followUp7d, activeLeads });
+    } catch (err) {
+      console.error('[SERYX LEADS]', err);
+      res.status(500).json({ ok: false, error: 'Error consultando leads' });
+    }
   });
 
-  // 7. MARCAR RESPUESTA POSITIVA -> ENVÍA LINK CON LEAD_ID Y ACTIVA SEGUIMIENTO
-  app.post('/api/outreach/positive', async (req, res) => {
-    const { leadId } = req.body;
-    const lead = await LeadOutreach.findOne({ leadId });
-    if (!lead) return res.status(404).json({ ok: false, error: 'Lead no encontrado' });
+  // 7. MARCAR RESPUESTA POSITIVA (SOLO STAFF)
+  app.post('/api/outreach/positive', validarStaff, async (req, res) => {
+    try {
+      const leadId = String(req.body.leadId || '');
+      const lead = await LeadOutreach.findOne({ leadId });
+      if (!lead) return res.status(404).json({ ok: false, error: 'Lead no encontrado' });
 
-    const trackingUrl = seryx.crearLinkLead(BASE_URL, lead.leadId);
-    await enviarLinkSeguimiento(lead, trackingUrl).catch(() => {});
+      const trackingUrl = seryx.crearLinkLead(BASE_URL, lead.leadId);
+      await enviarLinkSeguimiento(lead, trackingUrl).catch(() => {});
 
-    lead.status = 'LINK_SENT';
-    lead.linkSentAt = new Date();
-    await lead.save();
-
-    res.json({ ok: true, leadId: lead.leadId, trackingUrl });
-  });
-
-  // 8. DESCARTAR LEAD (NO COMPRÓ)
-  app.post('/api/outreach/discard', async (req, res) => {
-    const { leadId } = req.body;
-    await LeadOutreach.updateOne({ leadId }, { status: 'DISCARDED' });
-    res.json({ ok: true, leadId });
-  });
-
-  // 9. LINK CORTO /v/:leadId -> REGISTRA APERTURA Y REDIRIGE AL VIDEO EN FLUJO
-  app.get('/v/:leadId', async (req, res) => {
-    const { leadId } = req.params;
-    const lead = await LeadOutreach.findOneAndUpdate(
-      { leadId },
-      { loomViewed: true, $inc: { viewsCount: 1 }, lastViewedAt: new Date() },
-      { new: true }
-    );
-    const tipo = lead?.type || 'CONSULTORIA';
-    res.redirect(302, `${FRONTEND_URL}/index.html?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
-  });
-
-  // 10. RECIBIR % DE AVANCE (50%, 70%, 80%) DESDE SERYX SDK
-  app.post('/api/outreach/progress', async (req, res) => {
-    const { leadId, progress } = req.body;
-    if (!leadId || typeof progress !== 'number') return res.status(400).json({ ok: false });
-
-    const lead = await LeadOutreach.findOne({ leadId });
-    if (lead && progress > lead.progress) {
-      lead.progress = progress;
+      lead.status = 'LINK_SENT';
+      lead.linkSentAt = new Date();
       await lead.save();
+
+      res.json({ ok: true, leadId: lead.leadId, trackingUrl });
+    } catch (err) {
+      console.error('[SERYX POSITIVE]', err);
+      res.status(500).json({ ok: false, error: 'Error actualizando lead' });
     }
-    res.json({ ok: true });
   });
 
-  // 11. RECIBIR ERROR DE CLIENTE -> AISLADO POR API KEY (SLACK + PUSH DEL CLIENTE)
+  // 8. DESCARTAR LEAD (SOLO STAFF)
+  app.post('/api/outreach/discard', validarStaff, async (req, res) => {
+    try {
+      const leadId = String(req.body.leadId || '');
+      await LeadOutreach.updateOne({ leadId }, { status: 'DISCARDED' });
+      res.json({ ok: true, leadId });
+    } catch (err) {
+      console.error('[SERYX DISCARD]', err);
+      res.status(500).json({ ok: false, error: 'Error descartando lead' });
+    }
+  });
+
+  // 9. LINK CORTO /v/:leadId (PÚBLICO PARA PROSPECTOS)
+  app.get('/v/:leadId', async (req, res) => {
+    try {
+      const leadId = String(req.params.leadId || '').slice(0, 40);
+      const lead = await LeadOutreach.findOneAndUpdate(
+        { leadId },
+        { loomViewed: true, $inc: { viewsCount: 1 }, lastViewedAt: new Date() },
+        { new: true }
+      );
+      const tipo = lead?.type || 'CONSULTORIA';
+      res.redirect(302, `${FRONTEND_URL}/index.html?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
+    } catch {
+      res.redirect(302, `${FRONTEND_URL}/index.html`);
+    }
+  });
+
+  // 10. RECIBIR % DE AVANCE DESDE SERYX SDK (PÚBLICO CON VALIDACIÓN)
+  app.post('/api/outreach/progress', async (req, res) => {
+    try {
+      const leadId = String(req.body.leadId || '').slice(0, 40);
+      const progress = Number(req.body.progress);
+      if (!leadId || Number.isNaN(progress) || progress < 0 || progress > 100) {
+        return res.status(400).json({ ok: false });
+      }
+
+      const lead = await LeadOutreach.findOne({ leadId });
+      if (lead && progress > lead.progress) {
+        lead.progress = progress;
+        await lead.save();
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ ok: false });
+    }
+  });
+
+  // 11. RECIBIR ERROR DE CLIENTE -> AISLADO POR API KEY
   app.post('/api/tracker/exit', validarTenant, async (req, res) => {
-    const { leadId, reason, detail, url, device, lang } = req.body;
-    if (!leadId || !reason) return res.status(400).json({ ok: false });
+    try {
+      const leadId = String(req.body.leadId || '').slice(0, 80);
+      const reason = String(req.body.reason || '').slice(0, 40);
+      const detail = String(req.body.detail || '').slice(0, 300);
+      const url = String(req.body.url || '').slice(0, 300);
+      const device = String(req.body.device || '').slice(0, 80);
+      const lang = String(req.body.lang || '').slice(0, 20);
 
-    await Incident.create({ clientId: req.tenant.clientId, leadId, reason, detail, url, device, lang });
+      if (!leadId || !reason) return res.status(400).json({ ok: false });
 
-    if (req.tenant.slackWebhook) {
-      await seryx.notificarSlack(req.tenant.slackWebhook, { leadId, reason, detail, device, lang, url });
+      await Incident.create({ clientId: req.tenant.clientId, leadId, reason, detail, url, device, lang });
+
+      if (req.tenant.slackWebhook) {
+        await seryx.notificarSlack(req.tenant.slackWebhook, { leadId, reason, detail, device, lang, url });
+      }
+
+      const payload = JSON.stringify({
+        title: `⚠️ Fuga por ${reason}`,
+        body: `${leadId}: ${detail}`,
+        url: '/client.html'
+      });
+      for (const sub of req.tenant.pushSubscriptions) {
+        await webpush.sendNotification(sub, payload).catch(() => {});
+      }
+
+      res.json({ ok: true, isolatedTo: req.tenant.clientId });
+    } catch (err) {
+      console.error('[SERYX TRACKER EXIT]', err);
+      res.status(500).json({ ok: false, error: 'Error registrando evento' });
     }
-
-    const payload = JSON.stringify({
-      title: `⚠️ Fuga por ${reason}`,
-      body: `${leadId}: ${detail}`,
-      url: '/client.html'
-    });
-    for (const sub of req.tenant.pushSubscriptions) {
-      await webpush.sendNotification(sub, payload).catch(() => {});
-    }
-
-    res.json({ ok: true, isolatedTo: req.tenant.clientId });
   });
 
   // 12. RESOLVER ERROR -> RECUPERAR AL VISITANTE POR PUSH
   app.post('/api/tracker/resolve-lead', validarTenant, async (req, res) => {
-    const { leadId } = req.body;
-    const incident = await Incident.findOneAndUpdate(
-      { clientId: req.tenant.clientId, leadId, resolved: false },
-      { resolved: true, resolvedAt: new Date() },
-      { new: true }
-    );
-    if (!incident) return res.json({ ok: false, error: 'Incidente no encontrado' });
+    try {
+      const leadId = String(req.body.leadId || '');
+      const incident = await Incident.findOneAndUpdate(
+        { clientId: req.tenant.clientId, leadId, resolved: false },
+        { resolved: true, resolvedAt: new Date() },
+        { new: true }
+      );
+      if (!incident) return res.json({ ok: false, error: 'Incidente no encontrado' });
 
-    const textos = {
-      BOTON_ERROR: 'un fallo en un botón',
-      DISPOSITIVO: 'un ajuste visual en tu dispositivo',
-      FORMULARIO_EXTENSO: 'el formulario',
-      CHATBOT: 'una pausa en el chat',
-      IDIOMA: 'el idioma de la página'
-    };
+      const textos = {
+        BOTON_ERROR: 'un fallo en un botón',
+        DISPOSITIVO: 'un ajuste visual en tu dispositivo',
+        FORMULARIO_EXTENSO: 'el formulario',
+        CHATBOT: 'una pausa en el chat',
+        IDIOMA: 'el idioma de la página'
+      };
 
-    let notified = false;
-    if (incident.visitorPushSub) {
-      await webpush.sendNotification(incident.visitorPushSub, JSON.stringify({
-        title: '✨ Ya lo solucionamos',
-        body: `Ey, saliste de la web por ${textos[incident.reason] || 'un detalle técnico'}. Ya está listo, ¿quieres regresar?`,
-        url: incident.url
-      })).catch(() => {});
-      notified = true;
+      let notified = false;
+      if (incident.visitorPushSub) {
+        await webpush.sendNotification(incident.visitorPushSub, JSON.stringify({
+          title: '✨ Ya lo solucionamos',
+          body: `Ey, saliste de la web por ${textos[incident.reason] || 'un detalle técnico'}. Ya está listo, ¿quieres regresar?`,
+          url: incident.url
+        })).catch(() => {});
+        notified = true;
+      }
+
+      res.json({ ok: true, leadNotified: notified });
+    } catch (err) {
+      console.error('[SERYX RESOLVE]', err);
+      res.status(500).json({ ok: false, error: 'Error resolviendo incidente' });
     }
-
-    res.json({ ok: true, leadNotified: notified });
   });
 
-  // 13. BOTÓN DE TEST COMPLETO (PUSH CON 10 SEGUNDOS DE DIFERENCIA ANDROID / IPHONE)
-  app.post('/api/test/full-flow', async (req, res) => {
+  // 13. BOTÓN DE TEST COMPLETO (SOLO STAFF)
+  app.post('/api/test/full-flow', validarStaff, strictLimiter, async (req, res) => {
     res.json({ ok: true, message: 'Test iniciado: Push a ADMIN ahora y a SUPERVISOR en 10 segundos.' });
 
     await enviarPushARol(
@@ -253,15 +334,31 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }, 10000);
   });
 
-  // 14. KUNFUPAY: CREAR CHECKOUT POR PAÍS (DESDE FLUJO.HTML)
-  app.post('/api/pay/kunfupay/create', async (req, res) => {
+  // 14. KUNFUPAY: CREAR CHECKOUT POR PAÍS (CON LISTA BLANCA DE PRECIOS)
+  app.post('/api/pay/kunfupay/create', strictLimiter, async (req, res) => {
     try {
-      const { plan = 'CONSULTORIA_450', amount = 450, country = 'US', email, leadId = '' } = req.body;
+      const PRECIOS_OFICIALES = {
+        CONSULTORIA_450: 450,
+        SERYX_RESTANTE: 1050,
+        SERYX_1500: 1500,
+        SERYX_2750: 2750
+      };
+
+      const plan = String(req.body.plan || 'CONSULTORIA_450');
+      const amount = PRECIOS_OFICIALES[plan];
+      if (!amount) {
+        return res.status(400).json({ ok: false, error: 'Plan inválido' });
+      }
+
+      const country = String(req.body.country || 'US').slice(0, 10);
+      const email = String(req.body.email || '').trim().slice(0, 150);
+      const leadId = String(req.body.leadId || '').slice(0, 40);
+
       const apiKey = process.env.KUNFUPAY_API_KEY;
       const apiUrl = process.env.KUNFUPAY_API_URL;
 
       if (!apiKey || !apiUrl) {
-        return res.status(503).json({ ok: false, error: 'Faltan KUNFUPAY_API_KEY / KUNFUPAY_API_URL en Render.' });
+        return res.status(503).json({ ok: false, error: 'Pasarela en configuración.' });
       }
 
       const kfRes = await fetch(apiUrl, {
@@ -271,13 +368,15 @@ module.exports = function mountSeryxBackend(app, webpush) {
           Authorization: `Bearer ${apiKey}`
         },
         body: JSON.stringify({
-          amount: Number(amount),
+          amount,
           currency: 'USD',
           country,
           customer_email: email,
           description: `SERYX - ${plan}`,
           metadata: { plan, email, leadId, country },
-          success_url: `${FRONTEND_URL}/client.html?paid=true`,
+          success_url: plan === 'CONSULTORIA_450'
+            ? `${FRONTEND_URL}/calculadora.html?paid=audit`
+            : `${FRONTEND_URL}/client.html?paid=true`,
           cancel_url: `${FRONTEND_URL}/flujo.html?leadId=${encodeURIComponent(leadId)}`,
           webhook_url: `${BASE_URL}/api/pay/kunfupay/webhook`
         })
@@ -287,22 +386,24 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const checkoutUrl = data.checkout_url || data.payment_url || data.url || data.data?.checkout_url;
 
       if (!kfRes.ok || !checkoutUrl) {
-        return res.status(400).json({ ok: false, error: data.message || 'KunfuPay no devolvió enlace de pago.' });
+        return res.status(400).json({ ok: false, error: 'No se pudo generar el enlace de pago.' });
       }
 
       res.json({ ok: true, checkoutUrl });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      console.error('[SERYX KUNFUPAY CREATE]', err);
+      res.status(500).json({ ok: false, error: 'Error iniciando pasarela' });
     }
   });
 
-  // 15. KUNFUPAY WEBHOOK: PAGO APROBADO -> CREA API KEY + AVISA POR PUSH
+  // 15. KUNFUPAY WEBHOOK (FAIL-CLOSED: RECHAZA SI FALTA FIRMA)
   app.post('/api/pay/kunfupay/webhook', async (req, res) => {
     try {
       const secret = process.env.KUNFUPAY_WEBHOOK_SECRET;
       const incomingSecret = req.headers['x-webhook-secret'] || req.headers['x-kunfupay-signature'];
-      if (secret && incomingSecret && incomingSecret !== secret) {
-        return res.status(401).json({ ok: false, error: 'Firma inválida' });
+
+      if (!secret || !incomingSecret || !safeEqual(String(incomingSecret), secret)) {
+        return res.status(401).json({ ok: false, error: 'Firma de webhook inválida' });
       }
 
       const body = req.body || {};
@@ -312,9 +413,9 @@ module.exports = function mountSeryxBackend(app, webpush) {
       if (!aprobado) return res.json({ ok: true, ignored: true });
 
       const meta = body.metadata || body.data?.metadata || {};
-      const plan = meta.plan || 'CONSULTORIA_450';
-      const email = meta.email || body.customer_email || '';
-      const leadId = meta.leadId || '';
+      const plan = String(meta.plan || 'CONSULTORIA_450');
+      const email = String(meta.email || body.customer_email || '');
+      const leadId = String(meta.leadId || '');
 
       const count = await Tenant.countDocuments({ plan: { $nin: ['ADMIN', 'SUPERVISOR'] } });
       const clientId = `CLI-${String(count + 1).padStart(2, '0')}`;
@@ -349,7 +450,8 @@ module.exports = function mountSeryxBackend(app, webpush) {
 
       res.json({ ok: true, clientId });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      console.error('[SERYX KUNFUPAY WEBHOOK]', err);
+      res.status(500).json({ ok: false, error: 'Error procesando webhook' });
     }
   });
 };
