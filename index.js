@@ -8,15 +8,13 @@ const mountSeryxBackend = require('./routes/seryxBackend');
 const { iniciarCrons, enviarPushARol } = require('./services/cron');
 const { securityHeaders, sanitizeNoSQL, apiLimiter } = require('./middleware/security');
 
+const app = express();
 app.set('trust proxy', 1); // Obligatorio en Render para leer la IP real
+app.use(cors());
 app.use(securityHeaders);
 app.use(express.json({ limit: '5mb' })); // Permite subir tus CSV de +4,000 leads sin saturar RAM
 app.use(sanitizeNoSQL);
 app.use('/api/', apiLimiter);
-
-const app = express();
-app.use(cors());
-app.use(express.json({ limit: '5mb' }));
 
 // 1. Conexión a MongoDB
 if (process.env.MONGO_URI) {
