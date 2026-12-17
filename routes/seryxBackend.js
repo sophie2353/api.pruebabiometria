@@ -12,6 +12,23 @@ module.exports = function mountSeryxBackend(app, webpush) {
   const BASE_URL = (process.env.BASE_URL || 'https://apisimulacion-3re4.onrender.com').replace(/\/$/, '');
   const FRONTEND_URL = (process.env.FRONTEND_URL || BASE_URL).replace(/\/$/, '');
 
+  function normalizarHost(rawUrl) {
+    try {
+      const clean = String(rawUrl || '').trim();
+      const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+      return parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    } catch {
+      return String(rawUrl || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/+$/, '');
+    }
+  }
+
+  function generarLeadId(owner) {
+    const prefix = owner === 'SUPERVISOR' ? 'SUP' : 'ADM';
+    const stamp = Date.now().toString(36).slice(-5).toUpperCase();
+    const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+    return `${prefix}-${stamp}${rand}`;
+  }
+
   // 1. SERVIR EL SDK PRIVADO SERYX PARA CUALQUIER WEB
   app.get('/seryx.js', (req, res) => {
     res.sendFile(seryx.sdkPath);
@@ -86,7 +103,6 @@ module.exports = function mountSeryxBackend(app, webpush) {
         return res.json({ ok: true, savedFor: String(leadId) });
       }
 
-      // Si intenta suscribirse como ADMIN o SUPERVISOR, exige llave Staff
       if (!apiKey) {
         const staffSecret = process.env.STAFF_API_SECRET;
         const incoming = req.headers['x-staff-key'];
@@ -153,6 +169,119 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
+  // 5B. GUARDAR WEB FALLIDA AUTOMÁTICAMENTE DESDE CALCULADORA (SUPERVISOR / ADMIN)
+  app.post('/api/outreach/audit-fail', validarStaff, async (req, res) => {
+    try {
+      const safeOwner = String(req.body.owner || 'SUPERVISOR').toUpperCase() === 'ADMIN' ? 'ADMIN' : 'SUPERVISOR';
+      const website = String(req.body.website || '').trim().slice(0, 300);
+      if (!website) {
+        return res.status(400).json({ ok: false, error: 'Falta website' });
+      }
+
+      const host = normalizarHost(website);
+      const incomingId = String(req.body.leadId || '').trim().slice(0, 40);
+      const regexHost = new RegExp(host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+
+      let existing = await LeadOutreach.findOne({
+        owner: safeOwner,
+        status: 'AUDIT_PENDING',
+        website: regexHost
+      });
+
+      const updateFields = {
+        website,
+        company: host || website,
+        auditSummary: String(req.body.auditSummary || '').slice(0, 500),
+        auditDetails: req.body.auditDetails || null,
+        progressPct: Number.isFinite(Number(req.body.progressPct)) ? Number(req.body.progressPct) : null,
+        exitPct: Number.isFinite(Number(req.body.exitPct)) ? Number(req.body.exitPct) : null,
+        monthlyLoss: Number.isFinite(Number(req.body.monthlyLoss)) ? Number(req.body.monthlyLoss) : 0,
+        type: 'CONSULTORIA',
+        status: 'AUDIT_PENDING'
+      };
+
+      if (existing) {
+        Object.assign(existing, updateFields);
+        await existing.save();
+        return res.json({ ok: true, leadId: existing.leadId, lead: existing });
+      }
+
+      const finalId = incomingId && !incomingId.startsWith('TMP-') ? incomingId : generarLeadId(safeOwner);
+      const created = await LeadOutreach.findOneAndUpdate(
+        { leadId: finalId },
+        { $set: { owner: safeOwner, ...updateFields }, $setOnInsert: { leadId: finalId } },
+        { upsert: true, new: true }
+      );
+
+      res.json({ ok: true, leadId: created.leadId, lead: created });
+    } catch (err) {
+      console.error('[SERYX AUDIT FAIL]', err);
+      res.status(500).json({ ok: false, error: 'Error guardando fallo de calculadora' });
+    }
+  });
+
+  // 5C. RECIBIR TABLA EDITADA (IG / IG+LINKEDIN O SOLO GMAIL) -> COLA CRON 8:00 AM
+  app.post('/api/outreach/audit-batch', validarStaff, async (req, res) => {
+    try {
+      const safeOwner = String(req.body.owner || 'SUPERVISOR').toUpperCase() === 'ADMIN' ? 'ADMIN' : 'SUPERVISOR';
+      const rawChannel = String(req.body.channel || '').toLowerCase();
+      const channel = safeOwner === 'ADMIN'
+        ? 'gmail'
+        : (rawChannel === 'instagram_linkedin' ? 'instagram_linkedin' : 'instagram');
+
+      const items = Array.isArray(req.body.items) ? req.body.items : [];
+      if (!items.length) {
+        return res.status(400).json({ ok: false, error: 'No hay filas para programar' });
+      }
+
+      const saved = [];
+      for (const item of items.slice(0, 100)) {
+        const website = String(item.website || '').trim().slice(0, 300);
+        if (!website) continue;
+
+        const incomingId = String(item.leadId || '').trim().slice(0, 40);
+        const leadId = incomingId && !incomingId.startsWith('TMP-') ? incomingId : generarLeadId(safeOwner);
+        const itemChannel = safeOwner === 'ADMIN'
+          ? 'gmail'
+          : (item.outreachChannel === 'instagram_linkedin' || item.channel === 'instagram_linkedin'
+            ? 'instagram_linkedin'
+            : channel);
+
+        const doc = await LeadOutreach.findOneAndUpdate(
+          { leadId },
+          {
+            $set: {
+              owner: safeOwner,
+              website,
+              company: normalizarHost(website) || website,
+              email: safeOwner === 'ADMIN' ? String(item.email || '').trim().slice(0, 150) : '',
+              instagram: safeOwner === 'SUPERVISOR' ? String(item.instagram || '').trim().slice(0, 150) : '',
+              niche: String(item.niche || '').trim().slice(0, 100),
+              country: String(item.country || '').trim().slice(0, 80),
+              city: String(item.city || '').trim().slice(0, 80),
+              outreachChannel: itemChannel,
+              auditSummary: String(item.auditSummary || '').slice(0, 500),
+              auditDetails: item.auditDetails || null,
+              progressPct: Number.isFinite(Number(item.progressPct)) ? Number(item.progressPct) : null,
+              exitPct: Number.isFinite(Number(item.exitPct)) ? Number(item.exitPct) : null,
+              status: 'AUDIT_QUEUED',
+              queuedAt: new Date(),
+              type: 'CONSULTORIA'
+            },
+            $setOnInsert: { leadId }
+          },
+          { upsert: true, new: true }
+        );
+        saved.push(doc);
+      }
+
+      res.json({ ok: true, count: saved.length, channel, items: saved });
+    } catch (err) {
+      console.error('[SERYX AUDIT BATCH]', err);
+      res.status(500).json({ ok: false, error: 'Error programando lote para CRON' });
+    }
+  });
+
   // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
   app.get('/api/outreach/leads', validarStaff, async (req, res) => {
     try {
@@ -161,14 +290,34 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const owner = allowedOwners.includes(rawOwner) ? rawOwner : 'ADMIN';
       const filter = owner === 'ALL' ? {} : { owner };
 
-      const [dailyManual, followUp72h, followUp7d, activeLeads] = await Promise.all([
+      const [
+        auditPending,
+        auditQueued,
+        auditReady,
+        dailyManual,
+        followUp72h,
+        followUp7d,
+        activeLeads
+      ] = await Promise.all([
+        LeadOutreach.find({ ...filter, status: 'AUDIT_PENDING' }).sort({ updatedAt: -1 }).limit(50),
+        LeadOutreach.find({ ...filter, status: 'AUDIT_QUEUED' }).sort({ queuedAt: -1 }).limit(100),
+        LeadOutreach.find({ ...filter, status: 'AUDIT_READY' }).sort({ releasedAt: -1 }).limit(50),
         LeadOutreach.find({ ...filter, status: { $in: ['PENDING', 'EMAIL_SENT'] } }).limit(20),
         LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gte: 70, $lte: 80 } }),
         LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gt: 80 } }),
         LeadOutreach.find({ ...filter, status: { $in: ['POSITIVE', 'LINK_SENT'] } }).sort({ lastViewedAt: -1 }).limit(50)
       ]);
 
-      res.json({ ok: true, dailyManual, followUp72h, followUp7d, activeLeads });
+      res.json({
+        ok: true,
+        auditPending,
+        auditQueued,
+        auditReady,
+        dailyManual,
+        followUp72h,
+        followUp7d,
+        activeLeads
+      });
     } catch (err) {
       console.error('[SERYX LEADS]', err);
       res.status(500).json({ ok: false, error: 'Error consultando leads' });
@@ -218,7 +367,9 @@ module.exports = function mountSeryxBackend(app, webpush) {
         { new: true }
       );
       const tipo = lead?.type || 'CONSULTORIA';
-      res.redirect(302, `${FRONTEND_URL}/index.html?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
+      const esAuditoria = Boolean(lead?.auditSummary || lead?.outreachChannel);
+      const destino = esAuditoria ? 'calculadora.html' : 'index.html';
+      res.redirect(302, `${FRONTEND_URL}/${destino}?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
     } catch {
       res.redirect(302, `${FRONTEND_URL}/index.html`);
     }
@@ -397,7 +548,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-    // 15. KUNFUPAY WEBHOOK (FAIL-CLOSED: RECHAZA SI FALTA FIRMA)
+  // 15. KUNFUPAY WEBHOOK (FAIL-CLOSED: RECHAZA SI FALTA FIRMA)
   app.post('/api/pay/kunfupay/webhook', async (req, res) => {
     try {
       const secret = process.env.KUNFUPAY_WEBHOOK_SECRET;
@@ -456,7 +607,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 16. ESCÁNER REAL DE WEB EN VIVO (SIN PUPPETEER / CERO SOBRECARGA DE RAM)
+  // 16. ESCÁNER REAL DETALLADO (SIN PUPPETEER / CERO SOBRECARGA DE RAM)
   function validarUrlPublica(rawUrl) {
     try {
       const clean = String(rawUrl || '').trim();
@@ -482,6 +633,16 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   }
 
+  function nombreCortoRecurso(src, baseUrl) {
+    try {
+      const u = new URL(src, baseUrl);
+      const file = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+      return `${u.hostname}/${file}`.slice(0, 65);
+    } catch {
+      return String(src || '').slice(0, 65);
+    }
+  }
+
   app.post('/api/audit/scan', async (req, res) => {
     const targetUrl = validarUrlPublica(req.body?.url);
     if (!targetUrl) {
@@ -503,89 +664,270 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const ttfbMs = Date.now() - start;
 
       if (!response.ok) {
+        const msg = `El servidor respondió HTTP ${response.status} (firewall o bloqueo anti-bot activo).`;
         return res.json({
           ok: true,
           scannedUrl: targetUrl,
           blockedByFirewall: true,
-          metrics: { brokenButtons: 2, formFields: 5, mobileIssues: 2, ttfbMs, leakRate: 0.25 },
-          findings: [
-            `El servidor respondió con bloqueo HTTP ${response.status} (firewall activo; requiere auditoría profunda de 24h).`,
-            'Fricción estimada en embudo de captura y respuesta móvil sin monitoreo de caída.'
-          ]
+          metrics: {
+            brokenButtons: 0,
+            formFields: 0,
+            mobileIssues: 1,
+            ttfbMs,
+            totalLoadMs: ttfbMs,
+            leakRate: 0.24,
+            progressPct: 15,
+            exitPct: 24
+          },
+          details: {
+            brokenButtonsList: [],
+            formIssuesList: [],
+            slowResourcesList: [{
+              label: `Acceso bloqueado (HTTP ${response.status})`,
+              reason: 'No permitió leer botones ni formularios desde fuera; requiere auditoría de 24h.',
+              durationMs: ttfbMs
+            }]
+          },
+          findings: [msg]
         });
       }
 
       const html = await response.text();
+      const totalLoadMs = Date.now() - start;
+      const htmlKb = Math.round(Buffer.byteLength(html, 'utf8') / 1024);
       const $ = cheerio.load(html);
 
-      // 1. Botones y enlaces rotos / muertos
+      // 1. BOTONES Y ENLACES SIN DESTINO / CON FALLO (CON NOMBRE EXACTO)
+      const brokenButtonsList = [];
       let brokenButtons = 0;
+
       $('a').each((_, el) => {
         const href = ($(el).attr('href') || '').trim();
-        if (!href || href === '#' || href.startsWith('javascript:')) brokenButtons++;
+        const isDead = !href || href === '#' || href.toLowerCase().startsWith('javascript:');
+        if (!isDead) return;
+        brokenButtons++;
+        if (brokenButtonsList.length < 20) {
+          const rawTxt = ($(el).text() || $(el).attr('aria-label') || $(el).attr('title') || '').replace(/\s+/g, ' ').trim();
+          const label = rawTxt ? `Enlace "${rawTxt.slice(0, 48)}"` : 'Enlace sin texto visible';
+          brokenButtonsList.push({
+            label,
+            href: href || '(sin href)',
+            reason: !href
+              ? 'No tiene atributo href (no redirige a ningún lado).'
+              : href === '#'
+                ? 'Apunta a "#" sin destino real.'
+                : 'Usa javascript: sin URL de respaldo.'
+          });
+        }
       });
+
       $('button').each((_, el) => {
         const type = ($(el).attr('type') || '').toLowerCase();
         const onclick = $(el).attr('onclick');
         const insideForm = $(el).closest('form').length > 0;
-        if (!insideForm && !onclick && type !== 'button' && type !== 'submit') brokenButtons++;
+        const isDisabled = $(el).is('[disabled]');
+        const sinAccion = !insideForm && !onclick && type !== 'button' && type !== 'submit';
+        if (!sinAccion && !isDisabled) return;
+        brokenButtons++;
+        if (brokenButtonsList.length < 20) {
+          const rawTxt = ($(el).text() || $(el).attr('aria-label') || $(el).attr('title') || '').replace(/\s+/g, ' ').trim();
+          const label = rawTxt ? `Botón "${rawTxt.slice(0, 48)}"` : 'Botón sin texto visible';
+          brokenButtonsList.push({
+            label,
+            reason: isDisabled
+              ? 'Botón deshabilitado en el HTML inicial.'
+              : 'Fuera de formulario y sin tipo o acción explícita en el HTML.'
+          });
+        }
       });
 
-      // 2. Fricción en formularios (cantidad de campos visibles)
+      // 2. FORMULARIOS Y CAMPOS CON FRICCIÓN (DETALLE POR FORMULARIO)
+      const formIssuesList = [];
       let maxFormFields = 0;
-      $('form').each((_, form) => {
-        const count = $(form).find('input:not([type="hidden"]), select, textarea').length;
+
+      $('form').each((idx, form) => {
+        const $form = $(form);
+        const fields = $form.find('input:not([type="hidden"]), select, textarea');
+        const count = fields.length;
         if (count > maxFormFields) maxFormFields = count;
+
+        const formNameRaw = (
+          $form.attr('aria-label') ||
+          $form.attr('name') ||
+          $form.attr('id') ||
+          $form.find('h1, h2, h3, legend').first().text() ||
+          ''
+        ).replace(/\s+/g, ' ').trim();
+        const formLabel = formNameRaw ? `Formulario "${formNameRaw.slice(0, 42)}"` : `Formulario #${idx + 1}`;
+        const action = ($form.attr('action') || '').trim();
+
+        if (count >= 5) {
+          formIssuesList.push({
+            label: `${formLabel} (${count} campos)`,
+            reason: 'Demasiados campos para móvil; eleva la tasa de abandono antes de enviar.'
+          });
+        }
+        if (!action || action === '#') {
+          formIssuesList.push({
+            label: `${formLabel} (sin action)`,
+            reason: 'Sin ruta de envío HTML definida; si un script falla, el lead se pierde sin aviso.'
+          });
+        }
+
+        let sinEtiqueta = 0;
+        fields.each((__, inp) => {
+          const $inp = $(inp);
+          const id = $inp.attr('id');
+          const hasLabel = (id && $form.find(`label[for="${id}"]`).length > 0) ||
+            Boolean($inp.attr('aria-label') || $inp.attr('placeholder'));
+          if (!hasLabel) sinEtiqueta++;
+        });
+        if (sinEtiqueta > 0) {
+          formIssuesList.push({
+            label: `${formLabel} (${sinEtiqueta} campo(s) sin etiqueta)`,
+            reason: 'Campos sin label/placeholder claro dificultan completar en móvil.'
+          });
+        }
       });
+
       const standaloneInputs = $('form').length === 0
         ? $('input:not([type="hidden"]), select, textarea').length
         : 0;
       const formFields = Math.max(maxFormFields, standaloneInputs);
 
-      // 3. Problemas móviles y scripts pesados
+      if ($('form').length === 0 && standaloneInputs > 0) {
+        formIssuesList.push({
+          label: `${standaloneInputs} campo(s) fuera de <form>`,
+          reason: 'Inputs sueltos sin formulario padre; mayor riesgo de fallos al pulsar Enviar.'
+        });
+      } else if ($('form').length === 0 && standaloneInputs === 0) {
+        formIssuesList.push({
+          label: 'Sin formulario en HTML inicial',
+          reason: 'Posible carga tardía por JavaScript o falta de captura directa en primera vista.'
+        });
+      }
+
+      // 3. CARGA LENTA, SCRIPTS BLOQUEANTES Y ESTRUCTURA MÓVIL
+      const slowResourcesList = [];
       let mobileIssues = 0;
-      if (!$('meta[name="viewport"]').length) mobileIssues++;
-      const heavyScripts = $('script[src]').length;
-      if (heavyScripts > 12) mobileIssues++;
-      if (ttfbMs > 1800) mobileIssues++;
 
-      // 4. Armar hallazgos concretos en español
-      const findings = [];
-      if (brokenButtons > 0) {
-        findings.push(`${brokenButtons} botón(es) o enlace(s) sin destino funcional (# o vacíos) cortando el recorrido.`);
+      const hasViewport = $('meta[name="viewport"]').length > 0;
+      if (!hasViewport) {
+        mobileIssues++;
+        slowResourcesList.push({
+          label: 'Falta meta viewport móvil',
+          reason: 'La web puede verse cortada o desescalada en pantallas de teléfono.'
+        });
       }
-      if (formFields >= 5) {
-        findings.push(`Formulario con ${formFields} campos detectados (alta tasa de abandono en móvil).`);
-      } else if (formFields === 0) {
-        findings.push('Sin formulario de captura directo detectado en el HTML inicial (posible carga tardía o fuga).');
-      }
-      if (!$('meta[name="viewport"]').length) {
-        findings.push('Falta etiqueta viewport móvil: riesgo de desajuste visual en smartphones.');
-      }
+
       if (ttfbMs > 1500) {
-        findings.push(`Respuesta inicial lenta del servidor (${(ttfbMs / 1000).toFixed(1)}s antes de renderizar).`);
-      }
-      if (heavyScripts > 12) {
-        findings.push(`${heavyScripts} scripts externos cargando en paralelo (ralentizan clics y checkout).`);
-      }
-      if (!findings.length) {
-        findings.push('Estructura base operativa, pero sin rastreo de abandono >70% ni alertas de error en vivo.');
+        mobileIssues++;
+        slowResourcesList.push({
+          label: 'Respuesta inicial lenta (TTFB)',
+          reason: 'Supera el umbral recomendado de 1.5s antes de empezar a pintar la web.',
+          durationMs: ttfbMs
+        });
       }
 
-      // 5. Calcular tasa real de fuga (entre 18% y 48%)
+      if (totalLoadMs > 2500 && totalLoadMs - ttfbMs > 600) {
+        slowResourcesList.push({
+          label: `Descarga HTML lenta (${htmlKb} KB)`,
+          reason: 'El documento principal tarda en bajar en conexiones móviles.',
+          durationMs: totalLoadMs
+        });
+      }
+
+      const blockingHeadScripts = $('head script[src]:not([defer]):not([async])');
+      if (blockingHeadScripts.length > 0) {
+        mobileIssues++;
+        blockingHeadScripts.slice(0, 5).each((_, el) => {
+          const src = $(el).attr('src') || '';
+          slowResourcesList.push({
+            label: `Script bloqueante: ${nombreCortoRecurso(src, targetUrl)}`,
+            reason: 'Cargado en <head> sin defer/async; detiene el renderizado inicial.'
+          });
+        });
+      }
+
+      const heavyScripts = $('script[src]').length;
+      if (heavyScripts > 12) {
+        mobileIssues++;
+        slowResourcesList.push({
+          label: `${heavyScripts} scripts externos`,
+          reason: 'Muchos archivos JS en paralelo ralentizan clics y carga móvil.'
+        });
+      }
+
+      // 4. PORCENTAJE DE SALIDA (LEAK) Y DE AVANCE DEL CLIENTE ANTES DEL FALLO
+      const hasRealIssues =
+        brokenButtons > 0 ||
+        formIssuesList.length > 0 ||
+        slowResourcesList.length > 0;
+
+      const slowLoad = ttfbMs > 1500 || blockingHeadScripts.length > 0 || heavyScripts > 12;
+
       const rawScore =
         0.16 +
         Math.min(brokenButtons, 6) * 0.025 +
         (formFields >= 5 ? (formFields - 4) * 0.02 : 0.03) +
         mobileIssues * 0.035 +
         (ttfbMs > 1800 ? 0.04 : 0);
-      const leakRate = Number(Math.min(0.48, Math.max(0.18, rawScore)).toFixed(2));
+
+      const leakRate = hasRealIssues
+        ? Number(Math.min(0.48, Math.max(0.18, rawScore)).toFixed(2))
+        : 0.08;
+      const exitPct = Math.round(leakRate * 100);
+
+      let progressPct = 92;
+      if (hasRealIssues) {
+        if (slowLoad && brokenButtons === 0 && formIssuesList.length === 0) progressPct = 28;
+        else if (brokenButtons > 0 && formIssuesList.length === 0) progressPct = 55;
+        else if (formIssuesList.length > 0) progressPct = slowLoad ? 58 : 74;
+        else progressPct = 65;
+      }
+
+      // 5. HALLAZGOS RESUMIDOS EN ESPAÑOL
+      const findings = [];
+      if (brokenButtons > 0) {
+        findings.push(`${brokenButtons} botón(es) o enlace(s) sin destino o con fallo cortando el recorrido.`);
+      }
+      if (formFields >= 5) {
+        findings.push(`Formulario con ${formFields} campos detectados (alta tasa de abandono en móvil).`);
+      } else if (formFields === 0) {
+        findings.push('Sin formulario de captura directo en el HTML inicial (posible carga tardía o fuga).');
+      }
+      if (!hasViewport) findings.push('Falta etiqueta viewport móvil: riesgo de desajuste visual en smartphones.');
+      if (ttfbMs > 1500) findings.push(`Respuesta inicial lenta del servidor (${(ttfbMs / 1000).toFixed(1)}s).`);
+      if (blockingHeadScripts.length > 0) {
+        findings.push(`${blockingHeadScripts.length} script(s) bloqueantes en <head> retrasan el renderizado.`);
+      }
+      if (heavyScripts > 12) findings.push(`${heavyScripts} scripts externos cargando en paralelo.`);
+      if (!findings.length) {
+        findings.push('Estructura base operativa, pero sin rastreo de abandono >70% ni alertas en vivo.');
+      }
 
       return res.json({
         ok: true,
         scannedUrl: targetUrl,
         blockedByFirewall: false,
-        metrics: { brokenButtons, formFields, mobileIssues, ttfbMs, heavyScripts, leakRate },
+        metrics: {
+          brokenButtons,
+          formFields,
+          mobileIssues,
+          ttfbMs,
+          totalLoadMs,
+          htmlKb,
+          heavyScripts,
+          blockingScripts: blockingHeadScripts.length,
+          leakRate,
+          progressPct,
+          exitPct
+        },
+        details: {
+          brokenButtonsList,
+          formIssuesList,
+          slowResourcesList
+        },
         findings
       });
     } catch {
@@ -593,10 +935,28 @@ module.exports = function mountSeryxBackend(app, webpush) {
         ok: true,
         scannedUrl: targetUrl,
         blockedByFirewall: true,
-        metrics: { brokenButtons: 3, formFields: 6, mobileIssues: 2, ttfbMs: 7000, leakRate: 0.28 },
+        metrics: {
+          brokenButtons: 0,
+          formFields: 0,
+          mobileIssues: 1,
+          ttfbMs: 7000,
+          totalLoadMs: 7000,
+          leakRate: 0.28,
+          progressPct: 12,
+          exitPct: 28
+        },
+        details: {
+          brokenButtonsList: [],
+          formIssuesList: [],
+          slowResourcesList: [{
+            label: 'Tiempo de espera agotado (7s+)',
+            reason: 'Posible protección anti-bot o latencia muy alta en la carga inicial.',
+            durationMs: 7000
+          }]
+        },
         findings: [
-          'Tiempo de espera agotado o protección anti-bot activa en la web.',
-          'Posible bloqueo de scripts o latencia alta en dispositivos móviles.'
+          'Tiempo de espera agotado (7s+) o protección anti-bot activa en la web.',
+          'Requiere auditoría de 24h con script instalado para medir botones y formularios reales.'
         ]
       });
     }
