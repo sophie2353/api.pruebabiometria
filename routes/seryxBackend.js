@@ -11,10 +11,12 @@ const { validarStaff, strictLimiter, safeEqual } = require('../middleware/securi
 module.exports = function mountSeryxBackend(app, webpush) {
   const BASE_URL = (process.env.BASE_URL || 'https://apisimulacion-3re4.onrender.com').replace(/\/$/, '');
   const FRONTEND_URL = (process.env.FRONTEND_URL || BASE_URL).replace(/\/$/, '');
+  const ACTIVE_FOLLOWUP_STATUSES = ['LINK_SENT', 'AUDIT_READY', 'POSITIVE'];
 
   function normalizarHost(rawUrl) {
     try {
       const clean = String(rawUrl || '').trim();
+      if (!clean) return '';
       const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
       return parsed.hostname.replace(/^www\./i, '').toLowerCase();
     } catch {
@@ -27,6 +29,30 @@ module.exports = function mountSeryxBackend(app, webpush) {
     const stamp = Date.now().toString(36).slice(-5).toUpperCase();
     const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
     return `${prefix}-${stamp}${rand}`;
+  }
+
+  function linkRespaldoValido(plan) {
+    const BACKUP_PAY_LINKS = {
+      CONSULTORIA_450: (process.env.BACKUP_PAY_450_URL || '').trim(),
+      SERYX_RESTANTE: (process.env.BACKUP_PAY_1050_URL || '').trim(),
+      SERYX_1500: (process.env.BACKUP_PAY_1500_URL || '').trim(),
+      SERYX_2750: (process.env.BACKUP_PAY_2750_URL || '').trim()
+    };
+    const url = BACKUP_PAY_LINKS[plan] || '';
+    return /^https:\/\//i.test(url) ? url : '';
+  }
+
+  function enriquecerSeguimiento(lead, tier) {
+    const refDate = lead.linkSentAt || lead.lastProgressAt || lead.releasedAt || lead.createdAt;
+    const hoursElapsed = refDate ? Math.floor((Date.now() - new Date(refDate).getTime()) / 3600000) : 0;
+    const thresholdHours = tier === '7d' ? 168 : 72;
+    const notified = tier === '7d' ? Boolean(lead.followUp7dNotified) : Boolean(lead.followUp72hNotified);
+    return {
+      ...lead,
+      targetTier: tier,
+      hoursElapsed,
+      cronDue: notified || hoursElapsed >= thresholdHours
+    };
   }
 
   // 1. SERVIR EL SDK PRIVADO SERYX PARA CUALQUIER WEB
@@ -136,7 +162,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 5. CARGA MASIVA DESDE FRONTEND (SOLO STAFF, DIVIDE 50/50)
+  // 5. CARGA MASIVA SIN COLISIÓN DE IDs + DEDUPLICACIÓN (SOLO STAFF, 50/50)
   app.post('/api/outreach/upload', validarStaff, strictLimiter, async (req, res) => {
     try {
       const { contacts = [] } = req.body;
@@ -144,32 +170,106 @@ module.exports = function mountSeryxBackend(app, webpush) {
         return res.status(400).json({ ok: false, error: 'Lista vacía' });
       }
 
-      const mitad = Math.ceil(contacts.length / 2);
-      const docs = contacts.map((c, idx) => {
+      // Calcular el próximo correlativo real ignorando IDs alfanuméricos de auditoría
+      const existentes = await LeadOutreach.find({}, { leadId: 1, email: 1, website: 1 }).lean();
+      let maxAdmin = 0;
+      let maxSup = 0;
+      const seenEmails = new Set();
+      const seenHosts = new Set();
+
+      for (const row of existentes) {
+        const mAdm = /^ADM-(\d+)$/.exec(String(row.leadId || ''));
+        if (mAdm) maxAdmin = Math.max(maxAdmin, parseInt(mAdm[1], 10));
+        const mSup = /^SUP-(\d+)$/.exec(String(row.leadId || ''));
+        if (mSup) maxSup = Math.max(maxSup, parseInt(mSup[1], 10));
+
+        const em = String(row.email || '').trim().toLowerCase();
+        if (em) seenEmails.add(em);
+        const host = normalizarHost(row.website);
+        if (host) seenHosts.add(host);
+      }
+
+      const nextAdminStart = maxAdmin + 1;
+      const nextSupStart = maxSup + 1;
+      const nuevos = [];
+      let skippedDuplicates = 0;
+
+      for (const c of contacts) {
+        const email = String(c.email || '').trim().toLowerCase().slice(0, 150);
+        const website = String(c.website || '').trim().slice(0, 250);
+        const host = normalizarHost(website);
+
+        if ((email && seenEmails.has(email)) || (host && seenHosts.has(host))) {
+          skippedDuplicates++;
+          continue;
+        }
+        if (email) seenEmails.add(email);
+        if (host) seenHosts.add(host);
+
+        nuevos.push({
+          name: String(c.name || '').slice(0, 120),
+          company: String(c.company || '').slice(0, 120),
+          email,
+          linkedin: String(c.linkedin || '').slice(0, 250),
+          instagram: String(c.instagram || '').slice(0, 150),
+          website,
+          type: c.type === 'PRODUCTO' ? 'PRODUCTO' : 'CONSULTORIA'
+        });
+      }
+
+      if (!nuevos.length) {
+        return res.json({
+          ok: true,
+          total: contacts.length,
+          inserted: 0,
+          skippedDuplicates,
+          adminCount: 0,
+          supervisorCount: 0,
+          nextAdminStart,
+          nextSupStart
+        });
+      }
+
+      const mitad = Math.ceil(nuevos.length / 2);
+      const docs = nuevos.map((c, idx) => {
         const isAdmin = idx < mitad;
-        const num = String(isAdmin ? idx + 1 : idx - mitad + 1).padStart(4, '0');
+        const seq = isAdmin ? (nextAdminStart + idx) : (nextSupStart + (idx - mitad));
+        const num = String(seq).padStart(4, '0');
         return {
           leadId: `${isAdmin ? 'ADM' : 'SUP'}-${num}`,
           owner: isAdmin ? 'ADMIN' : 'SUPERVISOR',
-          name: String(c.name || '').slice(0, 120),
-          company: String(c.company || '').slice(0, 120),
-          email: String(c.email || '').slice(0, 150),
-          linkedin: String(c.linkedin || '').slice(0, 250),
-          instagram: String(c.instagram || '').slice(0, 150),
-          website: String(c.website || '').slice(0, 250),
-          type: c.type === 'PRODUCTO' ? 'PRODUCTO' : 'CONSULTORIA'
+          ...c
         };
       });
 
-      await LeadOutreach.insertMany(docs, { ordered: false }).catch(() => {});
-      res.json({ ok: true, total: docs.length, adminCount: mitad, supervisorCount: docs.length - mitad });
+      let inserted = 0;
+      try {
+        const resInsert = await LeadOutreach.insertMany(docs, { ordered: false });
+        inserted = resInsert.length;
+      } catch (bulkErr) {
+        if (Array.isArray(bulkErr.insertedDocs)) inserted = bulkErr.insertedDocs.length;
+        else if (typeof bulkErr.result?.nInserted === 'number') inserted = bulkErr.result.nInserted;
+        else throw bulkErr;
+        skippedDuplicates += Math.max(0, docs.length - inserted);
+      }
+
+      res.json({
+        ok: true,
+        total: contacts.length,
+        inserted,
+        skippedDuplicates,
+        adminCount: mitad,
+        supervisorCount: nuevos.length - mitad,
+        nextAdminStart,
+        nextSupStart
+      });
     } catch (err) {
       console.error('[SERYX UPLOAD]', err);
       res.status(500).json({ ok: false, error: 'Error cargando contactos' });
     }
   });
 
-  // 5B. GUARDAR WEB FALLIDA AUTOMÁTICAMENTE DESDE CALCULADORA (SUPERVISOR / ADMIN)
+  // 5B. GUARDAR WEB FALLIDA AUTOMÁTICAMENTE DESDE CALCULADORA
   app.post('/api/outreach/audit-fail', validarStaff, async (req, res) => {
     try {
       const safeOwner = String(req.body.owner || 'SUPERVISOR').toUpperCase() === 'ADMIN' ? 'ADMIN' : 'SUPERVISOR';
@@ -182,7 +282,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const incomingId = String(req.body.leadId || '').trim().slice(0, 40);
       const regexHost = new RegExp(host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
 
-      let existing = await LeadOutreach.findOne({
+      const existing = await LeadOutreach.findOne({
         owner: safeOwner,
         status: 'AUDIT_PENDING',
         website: regexHost
@@ -220,7 +320,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 5C. RECIBIR TABLA EDITADA (IG / IG+LINKEDIN O SOLO GMAIL) -> COLA CRON 8:00 AM
+  // 5C. RECIBIR TABLA EDITADA -> COLA CRON 8:00 AM
   app.post('/api/outreach/audit-batch', validarStaff, async (req, res) => {
     try {
       const safeOwner = String(req.body.owner || 'SUPERVISOR').toUpperCase() === 'ADMIN' ? 'ADMIN' : 'SUPERVISOR';
@@ -282,6 +382,65 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
+  // 5D. GUARDAR ESTADO "ENVIADO" EN MONGODB (ADMIN Y SUPERVISOR)
+  app.post('/api/outreach/mark-sent', validarStaff, async (req, res) => {
+    try {
+      const leadId = String(req.body.leadId || '').trim().slice(0, 40);
+      const sent = req.body.sent !== false;
+      const rawChannel = String(req.body.channel || '').toLowerCase();
+
+      const lead = await LeadOutreach.findOne({ leadId });
+      if (!lead) return res.status(404).json({ ok: false, error: 'Lead no encontrado' });
+
+      lead.sentByStaff = sent;
+      lead.auditSentAt = sent ? new Date() : null;
+      if (sent) {
+        const allowed = lead.owner === 'ADMIN'
+          ? ['gmail']
+          : ['instagram', 'instagram_linkedin', 'linkedin'];
+        if (allowed.includes(rawChannel)) lead.sentChannel = rawChannel;
+        else if (lead.outreachChannel) lead.sentChannel = lead.outreachChannel;
+        if (!lead.emailSentAt) lead.emailSentAt = new Date();
+      } else {
+        lead.sentChannel = '';
+      }
+
+      await lead.save();
+      res.json({ ok: true, leadId: lead.leadId, sentByStaff: lead.sentByStaff, auditSentAt: lead.auditSentAt });
+    } catch (err) {
+      console.error('[SERYX MARK SENT]', err);
+      res.status(500).json({ ok: false, error: 'Error guardando estado enviado' });
+    }
+  });
+
+  // 5E. GUARDAR ESTADO "SEGUIMIENTO LISTO" EN MONGODB (72h o Día 7)
+  app.post('/api/outreach/followup-done', validarStaff, async (req, res) => {
+    try {
+      const leadId = String(req.body.leadId || '').trim().slice(0, 40);
+      const tier = String(req.body.tier || '72h').toLowerCase() === '7d' ? '7d' : '72h';
+      const done = req.body.done !== false;
+
+      const lead = await LeadOutreach.findOne({ leadId });
+      if (!lead) return res.status(404).json({ ok: false, error: 'Lead no encontrado' });
+
+      if (tier === '7d') {
+        lead.followUp7dDone = done;
+        lead.followUp7dDoneAt = done ? new Date() : null;
+        lead.followUpStage = done ? '7D_DONE' : (lead.followUp7dNotified ? '7D_DUE' : 'TRACKING_80');
+      } else {
+        lead.followUp72hDone = done;
+        lead.followUp72hDoneAt = done ? new Date() : null;
+        lead.followUpStage = done ? '72H_DONE' : (lead.followUp72hNotified ? '72H_DUE' : 'TRACKING_70');
+      }
+
+      await lead.save();
+      res.json({ ok: true, leadId: lead.leadId, tier, done, followUpStage: lead.followUpStage });
+    } catch (err) {
+      console.error('[SERYX FOLLOWUP DONE]', err);
+      res.status(500).json({ ok: false, error: 'Error guardando seguimiento' });
+    }
+  });
+
   // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
   app.get('/api/outreach/leads', validarStaff, async (req, res) => {
     try {
@@ -295,18 +454,38 @@ module.exports = function mountSeryxBackend(app, webpush) {
         auditQueued,
         auditReady,
         dailyManual,
-        followUp72h,
-        followUp7d,
+        rawFollowUp72h,
+        rawFollowUp7d,
         activeLeads
       ] = await Promise.all([
-        LeadOutreach.find({ ...filter, status: 'AUDIT_PENDING' }).sort({ updatedAt: -1 }).limit(50),
-        LeadOutreach.find({ ...filter, status: 'AUDIT_QUEUED' }).sort({ queuedAt: -1 }).limit(100),
-        LeadOutreach.find({ ...filter, status: 'AUDIT_READY' }).sort({ releasedAt: -1 }).limit(50),
-        LeadOutreach.find({ ...filter, status: { $in: ['PENDING', 'EMAIL_SENT'] } }).limit(20),
-        LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gte: 70, $lte: 80 } }),
-        LeadOutreach.find({ ...filter, status: 'LINK_SENT', progress: { $gt: 80 } }),
-        LeadOutreach.find({ ...filter, status: { $in: ['POSITIVE', 'LINK_SENT'] } }).sort({ lastViewedAt: -1 }).limit(50)
+        LeadOutreach.find({ ...filter, status: 'AUDIT_PENDING' }).sort({ updatedAt: -1 }).limit(50).lean(),
+        LeadOutreach.find({ ...filter, status: 'AUDIT_QUEUED' }).sort({ queuedAt: -1 }).limit(100).lean(),
+        LeadOutreach.find({ ...filter, status: 'AUDIT_READY' }).sort({ releasedAt: -1 }).limit(50).lean(),
+        LeadOutreach.find({ ...filter, status: { $in: ['PENDING', 'EMAIL_SENT'] } }).limit(20).lean(),
+        LeadOutreach.find({
+          ...filter,
+          status: { $in: ACTIVE_FOLLOWUP_STATUSES },
+          progress: { $gte: 70, $lte: 80 },
+          followUp72hDone: { $ne: true }
+        }).sort({ progress: -1, lastProgressAt: -1 }).lean(),
+        LeadOutreach.find({
+          ...filter,
+          status: { $in: ACTIVE_FOLLOWUP_STATUSES },
+          progress: { $gt: 80 },
+          followUp7dDone: { $ne: true }
+        }).sort({ progress: -1, lastProgressAt: -1 }).lean(),
+        LeadOutreach.find({
+          ...filter,
+          $or: [
+            { status: { $in: ['POSITIVE', 'LINK_SENT'] } },
+            { status: 'AUDIT_READY', loomViewed: true },
+            { status: 'AUDIT_READY', progress: { $gt: 0 } }
+          ]
+        }).sort({ lastProgressAt: -1, lastViewedAt: -1 }).limit(50).lean()
       ]);
+
+      const followUp72h = rawFollowUp72h.map((l) => enriquecerSeguimiento(l, '72h'));
+      const followUp7d = rawFollowUp7d.map((l) => enriquecerSeguimiento(l, '7d'));
 
       res.json({
         ok: true,
@@ -324,21 +503,24 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 7. MARCAR RESPUESTA POSITIVA (SOLO STAFF)
+  // 7. MARCAR "RESPONDIÓ" (ACEPTÓ ENTRAR AL LINK -> NO FUERZA % DE SEGUIMIENTO)
   app.post('/api/outreach/positive', validarStaff, async (req, res) => {
     try {
       const leadId = String(req.body.leadId || '');
       const lead = await LeadOutreach.findOne({ leadId });
       if (!lead) return res.status(404).json({ ok: false, error: 'Lead no encontrado' });
 
-      const trackingUrl = seryx.crearLinkLead(BASE_URL, lead.leadId);
-      await enviarLinkSeguimiento(lead, trackingUrl).catch(() => {});
+      const trackingUrl = `${BASE_URL}/v/${encodeURIComponent(lead.leadId)}`;
+      if (lead.email) {
+        await enviarLinkSeguimiento(lead, trackingUrl).catch(() => {});
+      }
 
       lead.status = 'LINK_SENT';
-      lead.linkSentAt = new Date();
+      lead.leadUrl = trackingUrl;
+      lead.linkSentAt = lead.linkSentAt || new Date();
       await lead.save();
 
-      res.json({ ok: true, leadId: lead.leadId, trackingUrl });
+      res.json({ ok: true, leadId: lead.leadId, trackingUrl, progress: lead.progress || 0 });
     } catch (err) {
       console.error('[SERYX POSITIVE]', err);
       res.status(500).json({ ok: false, error: 'Error actualizando lead' });
@@ -357,15 +539,27 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 9. LINK CORTO /v/:leadId (PÚBLICO PARA PROSPECTOS)
+  // 9. LINK CORTO /v/:leadId (REGISTRA CLIC Y 25% INICIAL SIN BORRAR AUDIT_READY)
   app.get('/v/:leadId', async (req, res) => {
     try {
       const leadId = String(req.params.leadId || '').slice(0, 40);
       const lead = await LeadOutreach.findOneAndUpdate(
         { leadId },
-        { loomViewed: true, $inc: { viewsCount: 1 }, lastViewedAt: new Date() },
+        {
+          $set: { loomViewed: true, lastViewedAt: new Date() },
+          $inc: { viewsCount: 1 },
+          $max: { progress: 25 }
+        },
         { new: true }
       );
+
+      if (lead && (!lead.linkSentAt || !lead.lastStep)) {
+        if (!lead.linkSentAt) lead.linkSentAt = new Date();
+        if (!lead.lastStep) lead.lastStep = 'LINK_OPENED';
+        if (!lead.lastProgressAt) lead.lastProgressAt = new Date();
+        await lead.save();
+      }
+
       const tipo = lead?.type || 'CONSULTORIA';
       const esAuditoria = Boolean(lead?.auditSummary || lead?.outreachChannel);
       const destino = esAuditoria ? 'calculadora.html' : 'index.html';
@@ -375,22 +569,65 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 10. RECIBIR % DE AVANCE DESDE SERYX SDK (PÚBLICO CON VALIDACIÓN)
+  // 10. RECIBIR % DE AVANCE REAL DESDE LA WEB (MONOTÓNICO, TOPE PÚBLICO 99%)
   app.post('/api/outreach/progress', async (req, res) => {
     try {
-      const leadId = String(req.body.leadId || '').slice(0, 40);
-      const progress = Number(req.body.progress);
-      if (!leadId || Number.isNaN(progress) || progress < 0 || progress > 100) {
+      const leadId = String(req.body.leadId || '').trim().slice(0, 40);
+      const rawProgress = Number(req.body.progress);
+      const step = String(req.body.step || '').trim().slice(0, 40);
+
+      if (!leadId || Number.isNaN(rawProgress) || rawProgress < 0 || rawProgress > 100) {
         return res.status(400).json({ ok: false });
       }
 
       const lead = await LeadOutreach.findOne({ leadId });
-      if (lead && progress > lead.progress) {
-        lead.progress = progress;
-        await lead.save();
+      if (!lead) return res.json({ ok: true, ignored: true });
+      if (lead.status === 'CONVERTED' || lead.status === 'DISCARDED') {
+        return res.json({ ok: true, leadId: lead.leadId, progress: lead.progress, ignored: true });
       }
-      res.json({ ok: true });
-    } catch {
+
+      // 100% queda reservado solo para el webhook de pago confirmado
+      const safeProgress = Math.max(0, Math.min(99, Math.round(rawProgress)));
+      const now = new Date();
+      let changed = false;
+
+      if (!lead.linkSentAt) {
+        lead.linkSentAt = now;
+        changed = true;
+      }
+
+      if (safeProgress > (lead.progress || 0)) {
+        lead.progress = safeProgress;
+        lead.lastProgressAt = now;
+        changed = true;
+      }
+
+      if (step && step !== lead.lastStep) {
+        lead.lastStep = step;
+        changed = true;
+      }
+
+      // Clasifica automáticamente en seguimiento sin pisar estados vencidos o ya atendidos
+      if (lead.progress > 80 && !lead.followUp7dDone && !['7D_DUE', '7D_DONE'].includes(lead.followUpStage)) {
+        if (lead.followUpStage !== 'TRACKING_80') {
+          lead.followUpStage = 'TRACKING_80';
+          changed = true;
+        }
+      } else if (lead.progress >= 70 && lead.progress <= 80 && !lead.followUp72hDone && lead.followUpStage === 'NONE') {
+        lead.followUpStage = 'TRACKING_70';
+        changed = true;
+      }
+
+      if (changed) await lead.save();
+
+      res.json({
+        ok: true,
+        leadId: lead.leadId,
+        progress: lead.progress,
+        followUpStage: lead.followUpStage
+      });
+    } catch (err) {
+      console.error('[SERYX PROGRESS]', err);
       res.status(500).json({ ok: false });
     }
   });
@@ -486,7 +723,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }, 10000);
   });
 
-  // 14. KUNFUPAY: CREAR CHECKOUT POR PAÍS (CON LISTA BLANCA DE PRECIOS)
+  // 14. KUNFUPAY + FALLBACK AUTOMÁTICO A 3 LINKS DE PAGO DE RESPALDO
   app.post('/api/pay/kunfupay/create', strictLimiter, async (req, res) => {
     try {
       const PRECIOS_OFICIALES = {
@@ -508,40 +745,71 @@ module.exports = function mountSeryxBackend(app, webpush) {
 
       const apiKey = process.env.KUNFUPAY_API_KEY;
       const apiUrl = process.env.KUNFUPAY_API_URL;
+      const backupUrl = linkRespaldoValido(plan);
+
+      async function responderConRespaldo(motivo) {
+        if (!backupUrl) {
+          return res.status(503).json({ ok: false, error: motivo || 'Pasarela en configuración.' });
+        }
+
+        // Avisa a Admin porque los links externos de respaldo no pasan por el webhook de KunfuPay
+        enviarPushARol(
+          webpush, 'ADMIN',
+          `Checkout Respaldo (${plan})`,
+          `${email || 'Prospecto'} (${leadId || 'Sin LeadID'}) fue enviado al link de respaldo ($${amount}). Verifica pago manualmente.`,
+          '/admin.html'
+        ).catch(() => {});
+
+        return res.json({
+          ok: true,
+          checkoutUrl: backupUrl,
+          provider: 'backup',
+          fallback: true,
+          manualVerify: true,
+          plan,
+          amount
+        });
+      }
 
       if (!apiKey || !apiUrl) {
-        return res.status(503).json({ ok: false, error: 'Pasarela en configuración.' });
+        return await responderConRespaldo('KunfuPay aún no está configurado.');
       }
 
-      const kfRes = await fetch(apiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-          amount,
-          currency: 'USD',
-          country,
-          customer_email: email,
-          description: `SERYX - ${plan}`,
-          metadata: { plan, email, leadId, country },
-          success_url: plan === 'CONSULTORIA_450'
-            ? `${FRONTEND_URL}/calculadora.html?paid=audit`
-            : `${FRONTEND_URL}/client.html?paid=true`,
-          cancel_url: `${FRONTEND_URL}/flujo.html?leadId=${encodeURIComponent(leadId)}`,
-          webhook_url: `${BASE_URL}/api/pay/kunfupay/webhook`
-        })
-      });
+      try {
+        const kfRes = await fetch(apiUrl, {
+          method: 'POST',
+          signal: AbortSignal.timeout(8000),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            amount,
+            currency: 'USD',
+            country,
+            customer_email: email,
+            description: `SERYX - ${plan}`,
+            metadata: { plan, email, leadId, country },
+            success_url: plan === 'CONSULTORIA_450'
+              ? `${FRONTEND_URL}/calculadora.html?paid=audit`
+              : `${FRONTEND_URL}/client.html?paid=true`,
+            cancel_url: `${FRONTEND_URL}/flujo.html?leadId=${encodeURIComponent(leadId)}`,
+            webhook_url: `${BASE_URL}/api/pay/kunfupay/webhook`
+          })
+        });
 
-      const data = await kfRes.json();
-      const checkoutUrl = data.checkout_url || data.payment_url || data.url || data.data?.checkout_url;
+        const data = await kfRes.json().catch(() => ({}));
+        const checkoutUrl = data.checkout_url || data.payment_url || data.url || data.data?.checkout_url;
 
-      if (!kfRes.ok || !checkoutUrl) {
-        return res.status(400).json({ ok: false, error: 'No se pudo generar el enlace de pago.' });
+        if (!kfRes.ok || !checkoutUrl) {
+          return await responderConRespaldo('KunfuPay no devolvió enlace de pago.');
+        }
+
+        return res.json({ ok: true, checkoutUrl, provider: 'kunfupay', fallback: false });
+      } catch (kfErr) {
+        console.warn('[SERYX KUNFUPAY FALLBACK]', kfErr.message);
+        return await responderConRespaldo('KunfuPay tardó demasiado en responder.');
       }
-
-      res.json({ ok: true, checkoutUrl });
     } catch (err) {
       console.error('[SERYX KUNFUPAY CREATE]', err);
       res.status(500).json({ ok: false, error: 'Error iniciando pasarela' });
@@ -583,7 +851,20 @@ module.exports = function mountSeryxBackend(app, webpush) {
       });
 
       if (leadId) {
-        await LeadOutreach.updateOne({ leadId }, { status: 'CONVERTED' });
+        await LeadOutreach.updateOne(
+          { leadId },
+          {
+            $set: {
+              status: 'CONVERTED',
+              progress: 100,
+              lastStep: 'PAID',
+              lastProgressAt: new Date(),
+              followUp72hDone: true,
+              followUp7dDone: true,
+              followUpStage: '7D_DONE'
+            }
+          }
+        );
       }
 
       await enviarPushARol(
@@ -697,7 +978,6 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const htmlKb = Math.round(Buffer.byteLength(html, 'utf8') / 1024);
       const $ = cheerio.load(html);
 
-      // 1. BOTONES Y ENLACES SIN DESTINO / CON FALLO (CON NOMBRE EXACTO)
       const brokenButtonsList = [];
       let brokenButtons = 0;
 
@@ -741,7 +1021,6 @@ module.exports = function mountSeryxBackend(app, webpush) {
         }
       });
 
-      // 2. FORMULARIOS Y CAMPOS CON FRICCIÓN (DETALLE POR FORMULARIO)
       const formIssuesList = [];
       let maxFormFields = 0;
 
@@ -807,7 +1086,6 @@ module.exports = function mountSeryxBackend(app, webpush) {
         });
       }
 
-      // 3. CARGA LENTA, SCRIPTS BLOQUEANTES Y ESTRUCTURA MÓVIL
       const slowResourcesList = [];
       let mobileIssues = 0;
 
@@ -858,7 +1136,6 @@ module.exports = function mountSeryxBackend(app, webpush) {
         });
       }
 
-      // 4. PORCENTAJE DE SALIDA (LEAK) Y DE AVANCE DEL CLIENTE ANTES DEL FALLO
       const hasRealIssues =
         brokenButtons > 0 ||
         formIssuesList.length > 0 ||
@@ -886,7 +1163,6 @@ module.exports = function mountSeryxBackend(app, webpush) {
         else progressPct = 65;
       }
 
-      // 5. HALLAZGOS RESUMIDOS EN ESPAÑOL
       const findings = [];
       if (brokenButtons > 0) {
         findings.push(`${brokenButtons} botón(es) o enlace(s) sin destino o con fallo cortando el recorrido.`);
