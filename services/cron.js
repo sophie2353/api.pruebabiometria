@@ -141,9 +141,11 @@ async function configurarCron({ action, holidayMode }) {
 
   if (typeof holidayMode === 'boolean') {
     cfg.holidayMode = holidayMode;
-    // Si ya había una reactivación programada, la recalcula según la nueva opción
+    // Recalcula la reactivación programada según la nueva Opción Diciembre
     if (cfg.supervisorPaused && cfg.supervisorResumeFrom) {
-      const base = cfg.supervisorResumeFrom > tomorrowKey ? cfg.supervisorResumeFrom : tomorrowKey;
+      const base = cfg.supervisorPauseReason === 'SCHEDULED_RESUME'
+        ? tomorrowKey
+        : (cfg.supervisorResumeFrom > tomorrowKey ? cfg.supervisorResumeFrom : tomorrowKey);
       cfg.supervisorResumeFrom = calcularSiguienteDiaActivo(base, cfg.holidayMode).dateKey;
     }
   }
@@ -177,8 +179,25 @@ async function enviarPushARol(webpush, role, title, body, url = '/admin.html') {
   return true;
 }
 
+function limpiarNotaInterna(txt) {
+  return String(txt || '')
+    .replace(/\(?\s*puede ser por falta de an[aá]lisis en js\.?\s*verificar manualmente\.?\s*\)?/gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]+(\n|$)/g, '$1')
+    .replace(/[.,;:]+$/, '')
+    .trim();
+}
+
+function textoDeItem(item) {
+  if (typeof item === 'string') return item.trim();
+  return String(item?.label || item?.text || item?.name || item?.selector || '').trim();
+}
+
 function resumirFallo(lead) {
-  if (lead.auditSummary) return lead.auditSummary;
+  const cleanSummary = limpiarNotaInterna(lead.auditSummary || '');
+  if (cleanSummary) return cleanSummary;
+
   const parts = [];
   if (lead.auditDetails?.brokenButtons?.length) {
     parts.push(`${lead.auditDetails.brokenButtons.length} botón(es)/enlace(s) sin destino`);
@@ -186,11 +205,20 @@ function resumirFallo(lead) {
   if (lead.auditDetails?.formIssues?.length) {
     parts.push(`${lead.auditDetails.formIssues.length} fallo(s) en formulario`);
   }
+  if (lead.auditDetails?.mobileIssues?.length) {
+    const mobTxt = lead.auditDetails.mobileIssues
+      .slice(0, 2)
+      .map(textoDeItem)
+      .filter(Boolean)
+      .join(', ');
+    parts.push(mobTxt ? `fallos en móvil (${mobTxt})` : `${lead.auditDetails.mobileIssues.length} alerta(s) en móvil`);
+  }
   if (lead.auditDetails?.slowLoad) {
     parts.push('carga lenta en móvil');
   }
+
   return parts.length
-    ? parts.join(', ')
+    ? limpiarNotaInterna(parts.join(', '))
     : 'fricción técnica en botones, formularios y carga móvil que corta el recorrido de compra';
 }
 
@@ -290,6 +318,13 @@ function iniciarCrons(webpush) {
 
     try {
       const cfg = await getOrCreateCronConfig();
+
+      // Evita doble ejecución el mismo día si el servicio reinicia justo a las 08:00
+      if (cfg.lastRunDateKey === today.dateKey) {
+        console.log(`ℹ️ [CRON] Ya se ejecutó hoy (${today.dateKey}). Omitiendo duplicado.`);
+        return;
+      }
+
       const dayEval = evaluarDiaCron(today, cfg.holidayMode);
 
       // 1. Verificar calendario de Diciembre / Enero (23–27 pausa | 28–30 activo | 31–3 pausa | 4 ene+)
@@ -310,7 +345,6 @@ function iniciarCrons(webpush) {
 
       if (cfg.supervisorPaused) {
         if (cfg.supervisorResumeFrom && today.dateKey >= cfg.supervisorResumeFrom) {
-          // Día exacto de reactivación: desbloquea y salta el chequeo de inactividad en esta corrida
           cfg.supervisorPaused = false;
           cfg.supervisorPauseReason = '';
           cfg.supervisorResumeFrom = null;
