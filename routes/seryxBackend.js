@@ -492,7 +492,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
+    // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
   app.get('/api/outreach/leads', validarStaff, async (req, res) => {
     try {
       const rawOwner = String(req.query.owner || 'ADMIN').toUpperCase();
@@ -508,6 +508,9 @@ module.exports = function mountSeryxBackend(app, webpush) {
         rawFollowUp72h,
         rawFollowUp7d,
         activeLeads,
+        discardedLeads,
+        clientsCount,
+        errorsCount,
         cronControl
       ] = await Promise.all([
         LeadOutreach.find({ ...filter, status: 'AUDIT_PENDING' }).sort({ updatedAt: -1 }).limit(50).lean(),
@@ -534,6 +537,9 @@ module.exports = function mountSeryxBackend(app, webpush) {
             { status: 'AUDIT_READY', progress: { $gt: 0 } }
           ]
         }).sort({ lastProgressAt: -1, lastViewedAt: -1 }).limit(50).lean(),
+        LeadOutreach.find({ ...filter, status: 'DISCARDED' }).sort({ updatedAt: -1 }).limit(50).lean(),
+        Tenant.countDocuments({ active: true, clientId: { $nin: ['ADMIN', 'SUPERVISOR'] } }),
+        Incident.countDocuments({ resolved: false }),
         obtenerEstadoCron().catch(() => null)
       ]);
 
@@ -549,6 +555,8 @@ module.exports = function mountSeryxBackend(app, webpush) {
         followUp72h,
         followUp7d,
         activeLeads,
+        discardedLeads,
+        stats: { clients: clientsCount, errors: errorsCount },
         cronControl
       });
     } catch (err) {
