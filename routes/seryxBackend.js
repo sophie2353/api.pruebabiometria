@@ -5,12 +5,12 @@ const LeadOutreach = require('../models/LeadOutreach');
 const Incident = require('../models/Incident');
 const cheerio = require('cheerio');
 const { enviarLinkSeguimiento } = require('../services/mailer');
-const { enviarPushARol } = require('../services/cron');
+const { enviarPushARol, obtenerEstadoCron, configurarCron } = require('../services/cron');
 const { validarStaff, strictLimiter, safeEqual } = require('../middleware/security');
 
 module.exports = function mountSeryxBackend(app, webpush) {
-  const BASE_URL = (process.env.BASE_URL || 'https://apisimulacion-3re4.onrender.com').replace(/\/$/, '');
-  const FRONTEND_URL = (process.env.FRONTEND_URL || BASE_URL).replace(/\/$/, '');
+  const BASE_URL = (process.env.BASE_URL ||.replace(/\/$/, '');
+  const FRONTEND_URL = (process.env.FRONTEND_URL.replace(/\/$/, '');
   const ACTIVE_FOLLOWUP_STATUSES = ['LINK_SENT', 'AUDIT_READY', 'POSITIVE'];
 
   function normalizarHost(rawUrl) {
@@ -441,6 +441,36 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
+  // 5F. CONSULTAR ESTADO DEL CRON (PAUSA SUPERVISOR + MODO DICIEMBRE)
+  app.get('/api/cron/status', validarStaff, async (req, res) => {
+    try {
+      const status = await obtenerEstadoCron();
+      res.json(status);
+    } catch (err) {
+      console.error('[SERYX CRON STATUS]', err);
+      res.status(500).json({ ok: false, error: 'Error consultando estado del CRON' });
+    }
+  });
+
+  // 5G. CONTROLAR CRON ('resume_tomorrow' | 'pause_now' + toggle holidayMode)
+  app.post('/api/cron/control', validarStaff, strictLimiter, async (req, res) => {
+    try {
+      const rawAction = String(req.body.action || '').trim();
+      const action = ['resume_tomorrow', 'pause_now'].includes(rawAction) ? rawAction : '';
+      const holidayMode = typeof req.body.holidayMode === 'boolean' ? req.body.holidayMode : undefined;
+
+      if (!action && typeof holidayMode !== 'boolean') {
+        return res.status(400).json({ ok: false, error: 'Acción inválida' });
+      }
+
+      const status = await configurarCron({ action, holidayMode });
+      res.json(status);
+    } catch (err) {
+      console.error('[SERYX CRON CONTROL]', err);
+      res.status(500).json({ ok: false, error: 'Error actualizando CRON' });
+    }
+  });
+
   // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
   app.get('/api/outreach/leads', validarStaff, async (req, res) => {
     try {
@@ -503,21 +533,29 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 7. MARCAR "RESPONDIÓ" (ACEPTÓ ENTRAR AL LINK -> NO FUERZA % DE SEGUIMIENTO)
+  // 7. MARCAR "RESPONDIÓ" (APUNTA A FRONTEND_URL + CUENTA COMO ACTIVIDAD ENVIADA)
   app.post('/api/outreach/positive', validarStaff, async (req, res) => {
     try {
       const leadId = String(req.body.leadId || '');
       const lead = await LeadOutreach.findOne({ leadId });
       if (!lead) return res.status(404).json({ ok: false, error: 'Lead no encontrado' });
 
-      const trackingUrl = `${BASE_URL}/v/${encodeURIComponent(lead.leadId)}`;
+      const esAuditoria = Boolean(lead.auditSummary || lead.outreachChannel);
+      const destino = esAuditoria ? 'calculadora.html' : 'index.html';
+      const tipo = lead.type || 'CONSULTORIA';
+      const trackingUrl = `${FRONTEND_URL}/${destino}?leadId=${encodeURIComponent(lead.leadId)}&type=${tipo}`;
+
       if (lead.email) {
         await enviarLinkSeguimiento(lead, trackingUrl).catch(() => {});
       }
 
+      const now = new Date();
       lead.status = 'LINK_SENT';
       lead.leadUrl = trackingUrl;
-      lead.linkSentAt = lead.linkSentAt || new Date();
+      lead.linkSentAt = lead.linkSentAt || now;
+      lead.sentByStaff = true;
+      lead.auditSentAt = lead.auditSentAt || now;
+      if (!lead.emailSentAt) lead.emailSentAt = now;
       await lead.save();
 
       res.json({ ok: true, leadId: lead.leadId, trackingUrl, progress: lead.progress || 0 });
@@ -539,7 +577,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 9. LINK CORTO /v/:leadId (REGISTRA CLIC Y 25% INICIAL SIN BORRAR AUDIT_READY)
+  // 9. LINK CORTO /v/:leadId (COMPATIBILIDAD CON ENLACES ANTIGUOS)
   app.get('/v/:leadId', async (req, res) => {
     try {
       const leadId = String(req.params.leadId || '').slice(0, 40);
@@ -569,14 +607,16 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 10. RECIBIR % DE AVANCE REAL DESDE LA WEB (MONOTÓNICO, TOPE PÚBLICO 99%)
+  // 10. RECIBIR % DE AVANCE Y CLICS (countView) DESDE LA WEB (MONOTÓNICO, TOPE PÚBLICO 99%)
   app.post('/api/outreach/progress', async (req, res) => {
     try {
       const leadId = String(req.body.leadId || '').trim().slice(0, 40);
-      const rawProgress = Number(req.body.progress);
+      const hasProgress = req.body.progress !== undefined && req.body.progress !== null && req.body.progress !== '';
+      const countView = req.body.countView === true;
+      const rawProgress = hasProgress ? Number(req.body.progress) : 0;
       const step = String(req.body.step || '').trim().slice(0, 40);
 
-      if (!leadId || Number.isNaN(rawProgress) || rawProgress < 0 || rawProgress > 100) {
+      if (!leadId || (!hasProgress && !countView) || Number.isNaN(rawProgress) || rawProgress < 0 || rawProgress > 100) {
         return res.status(400).json({ ok: false });
       }
 
@@ -596,7 +636,14 @@ module.exports = function mountSeryxBackend(app, webpush) {
         changed = true;
       }
 
-      if (safeProgress > (lead.progress || 0)) {
+      if (countView) {
+        lead.loomViewed = true;
+        lead.lastViewedAt = now;
+        lead.viewsCount = (lead.viewsCount || 0) + 1;
+        changed = true;
+      }
+
+      if (hasProgress && safeProgress > (lead.progress || 0)) {
         lead.progress = safeProgress;
         lead.lastProgressAt = now;
         changed = true;
@@ -624,7 +671,8 @@ module.exports = function mountSeryxBackend(app, webpush) {
         ok: true,
         leadId: lead.leadId,
         progress: lead.progress,
-        followUpStage: lead.followUpStage
+        followUpStage: lead.followUpStage,
+        viewsCount: lead.viewsCount || 0
       });
     } catch (err) {
       console.error('[SERYX PROGRESS]', err);
