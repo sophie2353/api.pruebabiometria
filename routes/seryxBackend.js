@@ -13,6 +13,10 @@ const { validarStaff, strictLimiter, safeEqual } = require('../middleware/securi
 module.exports = function mountSeryxBackend(app, webpush) {
   const BASE_URL = (process.env.BASE_URL || '').replace(/\/+$/, '');
   const FRONTEND_URL = (process.env.FRONTEND_URL || BASE_URL).replace(/\/+$/, '');
+  if (!process.env.FRONTEND_URL || (BASE_URL && FRONTEND_URL === BASE_URL)) {
+    console.warn('[SERYX] Configura FRONTEND_URL en Render con el dominio del frontend (distinto a BASE_URL).');
+  }
+
   const ACTIVE_FOLLOWUP_STATUSES = ['LINK_SENT', 'AUDIT_READY', 'POSITIVE'];
   const PRECIOS_OFICIALES = {
     CONSULTORIA_450: 450,
@@ -28,8 +32,34 @@ module.exports = function mountSeryxBackend(app, webpush) {
       const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
       return parsed.hostname.replace(/^www\./i, '').toLowerCase();
     } catch {
-      return String(rawUrl || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/+$/, '');
+      return String(rawUrl || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '');
     }
+  }
+
+  function regexHostExacto(host) {
+    if (!host) return null;
+    const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`^\\s*(?:https?://)?(?:www\\.)?${escaped}(?:[:/?#\\s]|$)`, 'i');
+  }
+
+  function construirUrlFrontendLead(lead) {
+    const leadId = String(lead?.leadId || '').trim();
+    const tipo = String(lead?.type || 'CONSULTORIA').toUpperCase() === 'PRODUCTO' ? 'PRODUCTO' : 'CONSULTORIA';
+    const esAuditoria = Boolean(lead?.auditSummary || lead?.outreachChannel);
+    const destino = esAuditoria ? 'calculadora.html' : 'flujo.html';
+    if (!leadId) return `${FRONTEND_URL}/${destino}`;
+    return `${FRONTEND_URL}/${destino}?leadId=${encodeURIComponent(leadId)}&type=${encodeURIComponent(tipo)}`;
+  }
+
+  function conLeadUrlFrontend(lead) {
+    if (!lead) return lead;
+    const raw = String(lead.leadUrl || '').trim();
+    const esDeBackend =
+      !raw ||
+      (BASE_URL && raw.startsWith(BASE_URL)) ||
+      /^\/v\//i.test(raw) ||
+      /onrender\.com\/v\//i.test(raw);
+    return esDeBackend ? { ...lead, leadUrl: construirUrlFrontendLead(lead) } : lead;
   }
 
   function generarLeadId(owner) {
@@ -296,17 +326,16 @@ module.exports = function mountSeryxBackend(app, webpush) {
       }
 
       const host = normalizarHost(website);
+      const rxHost = regexHostExacto(host);
       const incomingId = String(req.body.leadId || '').trim().slice(0, 40);
 
       let existing = null;
-      if (host) {
-        const escapedHost = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regexHost = new RegExp(`(?:^|://|\\.)${escapedHost}(?:[:/]|$)`, 'i');
+      if (rxHost) {
         existing = await LeadOutreach.findOne({
           owner: safeOwner,
           status: 'AUDIT_PENDING',
-          website: regexHost
-        });
+          website: rxHost
+        }).sort({ updatedAt: -1 });
       }
 
       const updateFields = {
@@ -327,7 +356,14 @@ module.exports = function mountSeryxBackend(app, webpush) {
         return res.json({ ok: true, leadId: existing.leadId, lead: existing });
       }
 
-      const finalId = incomingId && !incomingId.startsWith('TMP-') ? incomingId : generarLeadId(safeOwner);
+      let finalId = incomingId && !incomingId.startsWith('TMP-') ? incomingId : generarLeadId(safeOwner);
+      if (incomingId && !incomingId.startsWith('TMP-')) {
+        const byId = await LeadOutreach.findOne({ leadId: incomingId }, { status: 1 }).lean();
+        if (byId && byId.status !== 'AUDIT_PENDING') {
+          finalId = generarLeadId(safeOwner);
+        }
+      }
+
       const created = await LeadOutreach.findOneAndUpdate(
         { leadId: finalId },
         { $set: { owner: safeOwner, ...updateFields }, $setOnInsert: { leadId: finalId } },
@@ -341,7 +377,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-  // 5C. RECIBIR TABLA EDITADA -> COLA CRON 8:00 AM
+  // 5C. RECIBIR TABLA EDITADA -> COLA CRON 8:00 AM (PROMUEVE PENDING + LIMPIA DUPLICADOS)
   app.post('/api/outreach/audit-batch', validarStaff, async (req, res) => {
     try {
       const safeOwner = String(req.body.owner || 'SUPERVISOR').toUpperCase() === 'ADMIN' ? 'ADMIN' : 'SUPERVISOR';
@@ -356,17 +392,45 @@ module.exports = function mountSeryxBackend(app, webpush) {
       }
 
       const saved = [];
+      const queuedIds = [];
+
       for (const item of items.slice(0, 100)) {
         const website = String(item.website || '').trim().slice(0, 300);
         if (!website) continue;
 
+        const host = normalizarHost(website);
+        const rxHost = regexHostExacto(host);
         const incomingId = String(item.leadId || '').trim().slice(0, 40);
-        const leadId = incomingId && !incomingId.startsWith('TMP-') ? incomingId : generarLeadId(safeOwner);
+
+        let existing = null;
+        if (incomingId && !incomingId.startsWith('TMP-')) {
+          const byId = await LeadOutreach.findOne({ leadId: incomingId });
+          if (byId && byId.owner === safeOwner && ['AUDIT_PENDING', 'AUDIT_QUEUED', 'DISCARDED'].includes(byId.status)) {
+            existing = byId;
+          }
+        }
+        if (!existing && rxHost) {
+          existing = await LeadOutreach.findOne({
+            owner: safeOwner,
+            status: 'AUDIT_PENDING',
+            website: rxHost
+          }).sort({ updatedAt: -1 });
+        }
+
+        const leadId = existing ? existing.leadId : generarLeadId(safeOwner);
         const itemChannel = safeOwner === 'ADMIN'
           ? 'gmail'
           : (item.outreachChannel === 'instagram_linkedin' || item.channel === 'instagram_linkedin'
             ? 'instagram_linkedin'
             : channel);
+
+        const auditSummary = String(item.auditSummary || '').slice(0, 500);
+        const leadUrl = construirUrlFrontendLead({
+          leadId,
+          type: 'CONSULTORIA',
+          auditSummary,
+          outreachChannel: itemChannel
+        });
 
         const doc = await LeadOutreach.findOneAndUpdate(
           { leadId },
@@ -374,17 +438,18 @@ module.exports = function mountSeryxBackend(app, webpush) {
             $set: {
               owner: safeOwner,
               website,
-              company: normalizarHost(website) || website,
+              company: host || website,
               email: safeOwner === 'ADMIN' ? String(item.email || '').trim().slice(0, 150) : '',
               instagram: safeOwner === 'SUPERVISOR' ? String(item.instagram || '').trim().slice(0, 150) : '',
               niche: String(item.niche || '').trim().slice(0, 100),
               country: String(item.country || '').trim().slice(0, 80),
               city: String(item.city || '').trim().slice(0, 80),
               outreachChannel: itemChannel,
-              auditSummary: String(item.auditSummary || '').slice(0, 500),
+              auditSummary,
               auditDetails: item.auditDetails || null,
               progressPct: Number.isFinite(Number(item.progressPct)) ? Number(item.progressPct) : null,
               exitPct: Number.isFinite(Number(item.exitPct)) ? Number(item.exitPct) : null,
+              leadUrl,
               status: 'AUDIT_QUEUED',
               queuedAt: new Date(),
               type: 'CONSULTORIA'
@@ -393,10 +458,22 @@ module.exports = function mountSeryxBackend(app, webpush) {
           },
           { upsert: true, new: true }
         );
+
+        // Elimina cualquier AUDIT_PENDING duplicado de la misma web que haya quedado sin IG/correo
+        if (rxHost) {
+          await LeadOutreach.deleteMany({
+            owner: safeOwner,
+            status: 'AUDIT_PENDING',
+            leadId: { $ne: leadId },
+            website: rxHost
+          });
+        }
+
         saved.push(doc);
+        queuedIds.push(doc.leadId);
       }
 
-      res.json({ ok: true, count: saved.length, channel, items: saved });
+      res.json({ ok: true, count: saved.length, channel, queuedIds, items: saved });
     } catch (err) {
       console.error('[SERYX AUDIT BATCH]', err);
       res.status(500).json({ ok: false, error: 'Error programando lote para CRON' });
@@ -492,7 +569,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
-    // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
+  // 6. OBTENER PANEL DE LEADS (SOLO STAFF)
   app.get('/api/outreach/leads', validarStaff, async (req, res) => {
     try {
       const rawOwner = String(req.query.owner || 'ADMIN').toUpperCase();
@@ -543,18 +620,39 @@ module.exports = function mountSeryxBackend(app, webpush) {
         obtenerEstadoCron().catch(() => null)
       ]);
 
-      const followUp72h = rawFollowUp72h.map((l) => enriquecerSeguimiento(l, '72h'));
-      const followUp7d = rawFollowUp7d.map((l) => enriquecerSeguimiento(l, '7d'));
+      const queuedHostTimes = new Map();
+      for (const q of auditQueued) {
+        const h = normalizarHost(q.website);
+        if (!h) continue;
+        const qt = q.queuedAt ? new Date(q.queuedAt).getTime() : 0;
+        const prev = queuedHostTimes.get(h) ?? -1;
+        if (qt > prev) queuedHostTimes.set(h, qt);
+      }
+      const queuedIds = new Set(auditQueued.map((q) => String(q.leadId || '').trim()).filter(Boolean));
+      const cleanAuditPending = auditPending.filter((p) => {
+        const pid = String(p.leadId || '').trim();
+        if (pid && queuedIds.has(pid)) return false;
+        const h = normalizarHost(p.website);
+        if (h && queuedHostTimes.has(h)) {
+          const qt = queuedHostTimes.get(h);
+          const pt = p.updatedAt ? new Date(p.updatedAt).getTime() : 0;
+          if (!pt || !qt || pt <= qt + 10000) return false;
+        }
+        return true;
+      });
+
+      const followUp72h = rawFollowUp72h.map((l) => conLeadUrlFrontend(enriquecerSeguimiento(l, '72h')));
+      const followUp7d = rawFollowUp7d.map((l) => conLeadUrlFrontend(enriquecerSeguimiento(l, '7d')));
 
       res.json({
         ok: true,
-        auditPending,
-        auditQueued,
-        auditReady,
-        dailyManual,
+        auditPending: cleanAuditPending,
+        auditQueued: auditQueued.map(conLeadUrlFrontend),
+        auditReady: auditReady.map(conLeadUrlFrontend),
+        dailyManual: dailyManual.map(conLeadUrlFrontend),
         followUp72h,
         followUp7d,
-        activeLeads,
+        activeLeads: activeLeads.map(conLeadUrlFrontend),
         discardedLeads,
         stats: { clients: clientsCount, errors: errorsCount },
         cronControl
@@ -575,10 +673,7 @@ module.exports = function mountSeryxBackend(app, webpush) {
         return res.status(409).json({ ok: false, error: 'El lead ya está convertido.' });
       }
 
-      const esAuditoria = Boolean(lead.auditSummary || lead.outreachChannel);
-      const destino = esAuditoria ? 'calculadora.html' : 'index.html';
-      const tipo = lead.type || 'CONSULTORIA';
-      const trackingUrl = `${FRONTEND_URL}/${destino}?leadId=${encodeURIComponent(lead.leadId)}&type=${tipo}`;
+      const trackingUrl = construirUrlFrontendLead(lead);
 
       if (lead.email) {
         await enviarLinkSeguimiento(lead, trackingUrl).catch(() => {});
@@ -633,12 +728,9 @@ module.exports = function mountSeryxBackend(app, webpush) {
         await lead.save();
       }
 
-      const tipo = lead?.type || 'CONSULTORIA';
-      const esAuditoria = Boolean(lead?.auditSummary || lead?.outreachChannel);
-      const destino = esAuditoria ? 'calculadora.html' : 'index.html';
-      res.redirect(302, `${FRONTEND_URL}/${destino}?leadId=${encodeURIComponent(leadId)}&type=${tipo}`);
+      res.redirect(302, construirUrlFrontendLead(lead || { leadId }));
     } catch {
-      res.redirect(302, `${FRONTEND_URL}/index.html`);
+      res.redirect(302, `${FRONTEND_URL}/flujo.html`);
     }
   });
 
@@ -683,7 +775,8 @@ module.exports = function mountSeryxBackend(app, webpush) {
         changed = true;
       }
 
-      if (step && step !== lead.lastStep) {
+      const esPasoInicial = step === 'FLOW_OPENED' || step === 'LINK_OPENED';
+      if (step && step !== lead.lastStep && !(esPasoInicial && (lead.progress || 0) > safeProgress)) {
         lead.lastStep = step;
         changed = true;
       }
@@ -867,7 +960,9 @@ module.exports = function mountSeryxBackend(app, webpush) {
             success_url: plan === 'CONSULTORIA_450'
               ? `${FRONTEND_URL}/calculadora.html?paid=audit${leadQuery}`
               : `${FRONTEND_URL}/client.html?paid=true${leadQuery}`,
-            cancel_url: `${FRONTEND_URL}/flujo.html?leadId=${encodeURIComponent(leadId)}`,
+            cancel_url: leadId
+              ? `${FRONTEND_URL}/flujo.html?leadId=${encodeURIComponent(leadId)}`
+              : `${FRONTEND_URL}/flujo.html`,
             webhook_url: `${BASE_URL}/api/pay/kunfupay/webhook`
           })
         });
