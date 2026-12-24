@@ -707,6 +707,23 @@ module.exports = function mountSeryxBackend(app, webpush) {
     }
   });
 
+    // 8B. ELIMINAR AUDIT_PENDING (INDIVIDUAL O TODOS) - SOLO STAFF
+  app.post('/api/outreach/audit-pending/clear', validarStaff, async (req, res) => {
+    try {
+      const safeOwner = String(req.body.owner || 'SUPERVISOR').toUpperCase() === 'ADMIN' ? 'ADMIN' : 'SUPERVISOR';
+      const leadId = String(req.body.leadId || '').trim().slice(0, 40);
+
+      const query = { owner: safeOwner, status: 'AUDIT_PENDING' };
+      if (leadId) query.leadId = leadId;
+
+      const result = await LeadOutreach.deleteMany(query);
+      res.json({ ok: true, deleted: result.deletedCount || 0 });
+    } catch (err) {
+      console.error('[SERYX CLEAR PENDING]', err);
+      res.status(500).json({ ok: false, error: 'Error eliminando pendientes' });
+    }
+  });
+
   // 9. LINK CORTO /v/:leadId (COMPATIBILIDAD CON ENLACES ANTIGUOS)
   app.get('/v/:leadId', async (req, res) => {
     try {
