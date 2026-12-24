@@ -77,6 +77,38 @@ function calcularSiguienteDiaActivo(startDateKey, holidayMode = true) {
   return getVetDateParts(new Date(`${cursor}T12:00:00-04:00`));
 }
 
+// ---------- Utilidades de dominio y URL ----------
+function normalizarHost(rawUrl) {
+  try {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+    return parsed.hostname.replace(/^www\./i, '').toLowerCase();
+  } catch {
+    return String(rawUrl || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '');
+  }
+}
+
+function regexHostExacto(host) {
+  if (!host) return null;
+  const escaped = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^\\s*(?:https?://)?(?:www\\.)?${escaped}(?:[:/?#\\s]|$)`, 'i');
+}
+
+function resolverFrontendUrl() {
+  const rawFront = (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
+  const rawBase = (process.env.BASE_URL || '').trim().replace(/\/+$/, '');
+
+  if (rawFront && (!rawBase || rawFront !== rawBase)) return rawFront;
+
+  console.warn(
+    !rawFront
+      ? '[CRON] Falta FRONTEND_URL en Render. Configúrala con tu dominio de frontend para no usar BASE_URL en los links.'
+      : '[CRON] FRONTEND_URL coincide con BASE_URL; revisa tu variable FRONTEND_URL en Render.'
+  );
+  return rawFront || rawBase;
+}
+
 // ---------- Configuración persistida en MongoDB ----------
 async function getOrCreateCronConfig() {
   let cfg = await CronConfig.findOne({ key: 'GLOBAL' });
@@ -242,11 +274,11 @@ function construirMensajesLead(lead, leadUrl) {
 
 // ---------- Liberar cola apuntando directo a FRONTEND_URL ----------
 async function procesarColaAuditoria({ ownerFilter = 'ALL' } = {}) {
-  const FRONTEND_URL = (
-    process.env.FRONTEND_URL ||
-    process.env.BASE_URL ||
-    'https://apisimulacion-3re4.onrender.com'
-  ).replace(/\/+$/, '');
+  const FRONTEND_URL = resolverFrontendUrl();
+  if (!FRONTEND_URL) {
+    console.error('[CRON] Abortando liberación de cola: falta FRONTEND_URL y BASE_URL en Render.');
+    return { total: 0, releasedAdmin: 0, releasedSup: 0 };
+  }
 
   const query = { status: 'AUDIT_QUEUED' };
   if (ownerFilter === 'ADMIN' || ownerFilter === 'SUPERVISOR') {
@@ -258,7 +290,7 @@ async function procesarColaAuditoria({ ownerFilter = 'ALL' } = {}) {
   let releasedSup = 0;
 
   for (const lead of enCola) {
-    const leadUrl = `${FRONTEND_URL}/calculadora.html?leadId=${encodeURIComponent(lead.leadId)}`;
+    const leadUrl = `${FRONTEND_URL}/calculadora.html?leadId=${encodeURIComponent(lead.leadId)}&type=CONSULTORIA`;
     const { coldGmail, coldIg, coldLi } = construirMensajesLead(lead, leadUrl);
 
     const isAdmin = lead.owner === 'ADMIN';
@@ -274,6 +306,17 @@ async function procesarColaAuditoria({ ownerFilter = 'ALL' } = {}) {
     lead.status = 'AUDIT_READY';
     lead.releasedAt = new Date();
     await lead.save();
+
+    // Limpia cualquier AUDIT_PENDING huérfano de la misma web para que no reaparezca en la tabla
+    const rxHost = regexHostExacto(normalizarHost(lead.website));
+    if (rxHost) {
+      await LeadOutreach.deleteMany({
+        owner: lead.owner,
+        status: 'AUDIT_PENDING',
+        leadId: { $ne: lead.leadId },
+        website: rxHost
+      });
+    }
 
     if (isAdmin) releasedAdmin++;
     else releasedSup++;
